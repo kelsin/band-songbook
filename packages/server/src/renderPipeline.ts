@@ -46,7 +46,10 @@ export async function renderSong(song: Song): Promise<SongRenders> {
 }
 
 export class RenderStore {
-  constructor(private dir: string) {
+  constructor(
+    private dir: string,
+    private onWritten?: (id: string) => void,
+  ) {
     fs.mkdirSync(path.join(dir, "renders"), { recursive: true });
   }
 
@@ -64,6 +67,7 @@ export class RenderStore {
       fs.rmSync(tmp, { force: true });
       throw e;
     }
+    this.onWritten?.(id);
   }
 
   get(id: string): SongRenders | undefined {

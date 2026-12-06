@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { Db } from "../db";
+import { bumpRevision, type Db } from "../db";
 import { guard, idParams, MAX_SONGS, name, newId, requireKnownSongs, songId } from "./lists";
 
 type Row = { id: string; name: string; song_ids: string };
@@ -10,9 +10,12 @@ const body = {
   properties: { name, songIds: { type: "array", maxItems: MAX_SONGS, items: songId } },
 };
 
+export const listPlaylists = (db: Db) =>
+  (db.prepare("SELECT * FROM playlists ORDER BY name COLLATE NOCASE, id").all() as Row[]).map(view);
+
 export function registerPlaylistRoutes(app: FastifyInstance, db: Db): void {
   app.get("/api/playlists", guard, async () => ({
-    playlists: (db.prepare("SELECT * FROM playlists ORDER BY name COLLATE NOCASE, id").all() as Row[]).map(view),
+    playlists: listPlaylists(db),
   }));
 
   app.post<{ Body: { name: string; songIds: string[] } }>(
@@ -23,6 +26,7 @@ export function registerPlaylistRoutes(app: FastifyInstance, db: Db): void {
       if (!requireKnownSongs(db, songIds, reply)) return reply;
       const id = newId();
       db.prepare("INSERT INTO playlists (id, name, song_ids) VALUES (?, ?, ?)").run(id, name, JSON.stringify(songIds));
+      bumpRevision(db);
       return reply.code(201).send({ id, name, songIds });
     },
   );
@@ -37,6 +41,7 @@ export function registerPlaylistRoutes(app: FastifyInstance, db: Db): void {
         .prepare("UPDATE playlists SET name = ?, song_ids = ? WHERE id = ?")
         .run(name, JSON.stringify(songIds), request.params.id);
       if (r.changes !== 1) return reply.code(404).send({ error: "not found" });
+      bumpRevision(db);
       return { id: request.params.id, name, songIds };
     },
   );
@@ -46,7 +51,9 @@ export function registerPlaylistRoutes(app: FastifyInstance, db: Db): void {
     { ...guard, schema: { params: idParams } },
     async (request, reply) => {
       const r = db.prepare("DELETE FROM playlists WHERE id = ?").run(request.params.id);
-      return r.changes === 1 ? reply.code(204).send() : reply.code(404).send({ error: "not found" });
+      if (r.changes !== 1) return reply.code(404).send({ error: "not found" });
+      bumpRevision(db);
+      return reply.code(204).send();
     },
   );
 }

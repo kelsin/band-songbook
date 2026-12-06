@@ -1,5 +1,5 @@
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
-import type { Db } from "./db";
+import { bumpRevision, type Db } from "./db";
 
 export type User = { id: string; name: string; isAdmin: boolean; roles: string[] };
 
@@ -113,6 +113,7 @@ export class UserStore {
         this.db.prepare("DELETE FROM user_roles WHERE user_id = ?").run(userId);
         const insert = this.db.prepare("INSERT INTO user_roles (user_id, role_id) VALUES (?, ?)");
         for (const roleId of roleIds) insert.run(userId, roleId);
+        bumpRevision(this.db);
       })
       .immediate();
   }
@@ -124,7 +125,8 @@ export class UserStore {
     if (!trimmed || trimmed.length > MAX_ROLE_LENGTH) {
       throw new UserStoreError("invalid_role", `role names must be 1-${MAX_ROLE_LENGTH} characters`);
     }
-    this.db.prepare("INSERT OR IGNORE INTO roles (id, name) VALUES (?, ?)").run(randomUUID(), trimmed);
+    const r = this.db.prepare("INSERT OR IGNORE INTO roles (id, name) VALUES (?, ?)").run(randomUUID(), trimmed);
+    if (r.changes > 0) bumpRevision(this.db);
   }
 
   byIdentity(issuer: string, subject: string): User | undefined {

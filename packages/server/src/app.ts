@@ -2,12 +2,13 @@ import path from "node:path";
 import { parseSong, type Song } from "@songbook/format";
 import Fastify, { type FastifyInstance } from "fastify";
 import { type AuthConfig, registerAuthRoutes } from "./auth";
-import { type Db, openDb } from "./db";
+import { bumpRevision, type Db, openDb } from "./db";
 import { UnsafeIdError } from "./ids";
 import { createRenderPipeline, RenderStore, type SongRenders } from "./renderPipeline";
 import { registerPlaylistRoutes } from "./routes/playlists";
 import { registerSetlistRoutes } from "./routes/setlists";
 import { registerSongRoutes } from "./routes/songs";
+import { registerSyncRoutes } from "./routes/sync";
 import { SongStore } from "./songStore";
 import { UserStore } from "./users";
 
@@ -40,6 +41,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   registerSongRoutes(app, deps.store, deps.renders);
   registerPlaylistRoutes(app, deps.db);
   registerSetlistRoutes(app, deps.db);
+  registerSyncRoutes(app, deps);
   return app;
 }
 
@@ -59,7 +61,7 @@ export type Config = {
  */
 export function createDeps(config: Config): AppDeps & { backfilled: Promise<void> } {
   const db = openDb(config.dbPath ?? path.join(config.dataDir, "songbook.db"));
-  const renders = new RenderStore(config.dataDir);
+  const renders = new RenderStore(config.dataDir, () => bumpRevision(db));
   const pipeline = createRenderPipeline(renders, config.renderSong ? { renderSong: config.renderSong } : {});
   const store = new SongStore(path.join(config.dataDir, "songs"), db, pipeline.onSaved);
   const users = new UserStore(db);

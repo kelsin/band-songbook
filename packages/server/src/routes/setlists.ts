@@ -1,5 +1,5 @@
 import type { FastifyInstance } from "fastify";
-import type { Db } from "../db";
+import { bumpRevision, type Db } from "../db";
 import { guard, idParams, MAX_SONGS, name, newId, requireKnownSongs, songId } from "./lists";
 
 type Entry = { songId: string; note?: string };
@@ -32,9 +32,12 @@ const body = {
   },
 };
 
+export const listSetlists = (db: Db) =>
+  (db.prepare("SELECT * FROM setlists ORDER BY name COLLATE NOCASE, id").all() as Row[]).map(view);
+
 export function registerSetlistRoutes(app: FastifyInstance, db: Db): void {
   app.get("/api/setlists", guard, async () => ({
-    setlists: (db.prepare("SELECT * FROM setlists ORDER BY name COLLATE NOCASE, id").all() as Row[]).map(view),
+    setlists: listSetlists(db),
   }));
 
   app.post<{ Body: Body }>("/api/setlists", { ...guard, schema: { body } }, async (request, reply) => {
@@ -48,6 +51,7 @@ export function registerSetlistRoutes(app: FastifyInstance, db: Db): void {
       venue ?? null,
       JSON.stringify(entries),
     );
+    bumpRevision(db);
     return reply.code(201).send(view({ id, name, date: date ?? null, venue: venue ?? null, entries: JSON.stringify(entries) }));
   });
 
@@ -61,6 +65,7 @@ export function registerSetlistRoutes(app: FastifyInstance, db: Db): void {
         .prepare("UPDATE setlists SET name = ?, date = ?, venue = ?, entries = ? WHERE id = ?")
         .run(name, date ?? null, venue ?? null, JSON.stringify(entries), request.params.id);
       if (r.changes !== 1) return reply.code(404).send({ error: "not found" });
+      bumpRevision(db);
       return view({ id: request.params.id, name, date: date ?? null, venue: venue ?? null, entries: JSON.stringify(entries) });
     },
   );
@@ -70,7 +75,9 @@ export function registerSetlistRoutes(app: FastifyInstance, db: Db): void {
     { ...guard, schema: { params: idParams } },
     async (request, reply) => {
       const r = db.prepare("DELETE FROM setlists WHERE id = ?").run(request.params.id);
-      return r.changes === 1 ? reply.code(204).send() : reply.code(404).send({ error: "not found" });
+      if (r.changes !== 1) return reply.code(404).send({ error: "not found" });
+      bumpRevision(db);
+      return reply.code(204).send();
     },
   );
 }

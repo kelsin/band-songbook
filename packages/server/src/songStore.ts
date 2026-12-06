@@ -2,7 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { parseSong, type ParseError, type Song } from "@songbook/format";
-import type { Db } from "./db";
+import { bumpRevision, type Db } from "./db";
 import { assertSafeId, UnsafeIdError } from "./ids";
 
 export type SongSummary = {
@@ -104,6 +104,7 @@ export class SongStore {
         .prepare("INSERT INTO revisions (id, version, author, at, source) VALUES (?, 1, ?, ?, ?)")
         .run(id, author, new Date().toISOString(), source);
       this.upsertIndex(id, 1, song);
+      bumpRevision(this.db);
     })();
     this.notifySaved(id, song);
     return { id, version: 1 };
@@ -122,6 +123,7 @@ export class SongStore {
         .run(id, version, author, new Date().toISOString(), source);
       this.upsertIndex(id, version, song);
       writeAtomic(this.file(id), source);
+      bumpRevision(this.db);
       return { version };
     })();
     this.notifySaved(id, song);
@@ -133,6 +135,23 @@ export class SongStore {
     const version = this.currentVersion(id);
     if (version === undefined) throw new SongNotFoundError(id);
     return { id, version, source: fs.readFileSync(this.file(id), "utf8") };
+  }
+
+  /** Every indexed song with its current source, sorted by id. Unreadable files are skipped. */
+  all(): { id: string; version: number; source: string }[] {
+    const rows = this.db.prepare("SELECT id, version FROM songs_index ORDER BY id").all() as {
+      id: string;
+      version: number;
+    }[];
+    const out: { id: string; version: number; source: string }[] = [];
+    for (const { id, version } of rows) {
+      try {
+        out.push({ id, version, source: fs.readFileSync(this.file(id), "utf8") });
+      } catch (e) {
+        console.warn(`all: skipping ${id}: ${e instanceof Error ? e.message : String(e)}`);
+      }
+    }
+    return out;
   }
 
   list(): SongSummary[] {
@@ -191,6 +210,7 @@ export class SongStore {
         if (!row || row.source !== source) {
           version += 1;
           addRevision.run(id, version, new Date().toISOString(), source);
+          bumpRevision(this.db);
         }
         this.upsertIndex(id, version, r.song);
       }
