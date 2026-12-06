@@ -1,24 +1,46 @@
 import { sameTuning, type SongMeta } from "@songbook/format";
 
-export type SetlistEntry = { song: SongMeta; note?: string };
+/** `song` is undefined when the entry's song is not in the cache. */
+export type SetlistEntry = { song: SongMeta | undefined; note?: string };
 
-/** A song without a duration counts as 0 and marks the total incomplete. */
+/**
+ * A song without a duration counts as 0 and marks the total incomplete; so does
+ * an entry whose song is not synced. `tuningChanges` holds original entry indices
+ * whose tuning differs (by pitch) from the previous synced entry.
+ */
 export function summarizeSetlist(entries: SetlistEntry[]): {
   totalSeconds: number;
   incomplete: boolean;
-  /** indices of entries whose tuning differs (by pitch) from the previous entry */
+  missing: number;
   tuningChanges: number[];
 } {
   let totalSeconds = 0;
   let incomplete = false;
+  let missing = 0;
   const tuningChanges: number[] = [];
+  let prev: SongMeta | undefined;
   entries.forEach((e, i) => {
+    if (!e.song) {
+      missing++;
+      incomplete = true;
+      return;
+    }
     if (e.song.duration === undefined) incomplete = true;
     else totalSeconds += e.song.duration;
-    if (i > 0 && !sameTuning(entries[i - 1]!.song.tuning, e.song.tuning)) tuningChanges.push(i);
+    if (prev && !sameTuning(prev.tuning, e.song.tuning)) tuningChanges.push(i);
+    prev = e.song;
   });
-  return { totalSeconds, incomplete, tuningChanges };
+  return { totalSeconds, incomplete, missing, tuningChanges };
 }
+
+export type PlayTimer = { startedAt: number | null; accumulatedMs: number };
+export const newTimer = (): PlayTimer => ({ startedAt: null, accumulatedMs: 0 });
+export const startTimer = (t: PlayTimer, now: number): PlayTimer => (t.startedAt === null ? { ...t, startedAt: now } : t);
+export const pauseTimer = (t: PlayTimer, now: number): PlayTimer =>
+  t.startedAt === null ? t : { startedAt: null, accumulatedMs: t.accumulatedMs + (now - t.startedAt) };
+/** Derived from timestamps, so skipped or throttled ticks lose nothing. */
+export const elapsedMs = (t: PlayTimer, now: number): number =>
+  t.accumulatedMs + (t.startedAt === null ? 0 : Math.max(0, now - t.startedAt));
 
 export function formatClock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds));
