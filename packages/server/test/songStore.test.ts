@@ -83,3 +83,30 @@ test("archived flag appears in list", () => {
 test("get unknown id throws", () => {
   expect(() => store.get("nope")).toThrow();
 });
+
+test("reindex records hand-edited file content as a new revision", () => {
+  const { id } = store.create(src("One"), "a");
+  fs.writeFileSync(path.join(dir, `${id}.song`), src("Edited"));
+  store.reindex();
+  expect(store.get(id).version).toBe(2);
+  expect(store.list()[0]!.title).toBe("Edited");
+  expect(store.revisions(id).map((r) => [r.version, r.author])).toEqual([[1, "a"], [2, "reindex"]]);
+  const row = db.prepare("SELECT source FROM revisions WHERE id = ? AND version = 2").get(id) as { source: string };
+  expect(row.source).toBe(src("Edited"));
+  expect(() => store.save(id, src("Next"), 1, "b")).toThrow(VersionConflictError);
+});
+
+test("reindex gives a file with no revisions a version 1 revision", () => {
+  fs.writeFileSync(path.join(dir, "orphan.song"), src("Orphan"));
+  store.reindex();
+  expect(store.get("orphan").version).toBe(1);
+  expect(store.revisions("orphan").map((r) => [r.version, r.author])).toEqual([[1, "reindex"]]);
+});
+
+test("reindex is idempotent when file matches latest revision", () => {
+  const { id } = store.create(src("One"), "a");
+  store.reindex();
+  store.reindex();
+  expect(store.revisions(id)).toHaveLength(1);
+  expect(store.get(id).version).toBe(1);
+});

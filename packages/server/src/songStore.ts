@@ -143,16 +143,27 @@ export class SongStore {
   }
 
   reindex(): void {
-    const maxVersion = this.db.prepare("SELECT MAX(version) AS v FROM revisions WHERE id = ?");
+    const latest = this.db.prepare(
+      "SELECT version, source FROM revisions WHERE id = ? ORDER BY version DESC LIMIT 1",
+    );
+    const addRevision = this.db.prepare(
+      "INSERT INTO revisions (id, version, author, at, source) VALUES (?, ?, 'reindex', ?, ?)",
+    );
     this.db.transaction(() => {
       this.db.prepare("DELETE FROM songs_index").run();
       for (const name of fs.readdirSync(this.dir)) {
         if (!name.endsWith(".song")) continue;
-        const r = parseSong(fs.readFileSync(path.join(this.dir, name), "utf8"));
+        const source = fs.readFileSync(path.join(this.dir, name), "utf8");
+        const r = parseSong(source);
         if (!r.ok) continue;
         const id = name.slice(0, -".song".length);
-        const row = maxVersion.get(id) as { v: number | null };
-        this.upsertIndex(id, row.v ?? 1, r.song);
+        const row = latest.get(id) as { version: number; source: string } | undefined;
+        let version = row?.version ?? 0;
+        if (!row || row.source !== source) {
+          version += 1;
+          addRevision.run(id, version, new Date().toISOString(), source);
+        }
+        this.upsertIndex(id, version, r.song);
       }
     })();
   }
