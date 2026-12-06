@@ -194,9 +194,19 @@ export class SongStore {
       this.db.prepare("DELETE FROM songs_index").run();
       for (const name of fs.readdirSync(this.dir)) {
         if (!name.endsWith(".song")) continue;
-        const source = fs.readFileSync(path.join(this.dir, name), "utf8");
+        let source: string;
+        try {
+          source = fs.readFileSync(path.join(this.dir, name), "utf8");
+        } catch (e) {
+          console.warn(`reindex: skipping ${JSON.stringify(name)}: ${e instanceof Error ? e.message : String(e)}`);
+          continue;
+        }
         const r = parseSong(source);
-        if (!r.ok) continue;
+        if (!r.ok) {
+          const why = r.errors.map((e) => `line ${e.line}: ${e.message}`).join("; ");
+          console.warn(`reindex: skipping ${JSON.stringify(name)}: ${why}`);
+          continue;
+        }
         const id = name.slice(0, -".song".length);
         try {
           assertSafeId(id);

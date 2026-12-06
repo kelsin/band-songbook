@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { beforeEach, expect, test } from "vitest";
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { openDb } from "../src/db";
 import { InvalidSongError, SongStore, VersionConflictError } from "../src/songStore";
 
@@ -109,4 +109,39 @@ test("reindex is idempotent when file matches latest revision", () => {
   store.reindex();
   expect(store.revisions(id)).toHaveLength(1);
   expect(store.get(id).version).toBe(1);
+});
+
+afterEach(() => vi.restoreAllMocks());
+
+const isRoot = typeof process.getuid === "function" && process.getuid() === 0;
+
+test("reindex skips a directory named x.song and warns", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fs.mkdirSync(path.join(dir, "x.song"));
+  fs.writeFileSync(path.join(dir, "ok.song"), src("Ok"));
+  store.reindex();
+  expect(store.list().map((s) => s.id)).toEqual(["ok"]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('"x.song"'));
+});
+
+test.skipIf(isRoot)("reindex skips an unreadable file and warns", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  const locked = path.join(dir, "locked.song");
+  fs.writeFileSync(locked, src("Locked"));
+  fs.chmodSync(locked, 0o000);
+  fs.writeFileSync(path.join(dir, "ok.song"), src("Ok"));
+  try {
+    store.reindex();
+  } finally {
+    fs.chmodSync(locked, 0o600);
+  }
+  expect(store.list().map((s) => s.id)).toEqual(["ok"]);
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining('"locked.song"'));
+});
+
+test("reindex warns about a file that does not parse", () => {
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+  fs.writeFileSync(path.join(dir, "bad.song"), "nope");
+  store.reindex();
+  expect(warn).toHaveBeenCalledWith(expect.stringMatching(/"bad\.song".*header/));
 });
