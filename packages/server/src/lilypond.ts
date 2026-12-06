@@ -6,7 +6,8 @@
 // LilyPond as-is: `checkSource` allows only plain music syntax (no `#`/`$` Scheme, only
 // allowlisted `\commands`, balanced braces so it cannot escape its wrapper). The process
 // then runs with no shell, a scrubbed env, a fresh temp dir, a 20 s process-group kill,
-// capped stdout/stderr and SVG sizes, and on Linux `prlimit` memory/file-size limits.
+// capped stdout/stderr and SVG sizes, at most LILYPOND_CONCURRENCY runs at once, and on
+// Linux `prlimit` memory/file-size limits (macOS has no per-process memory cap here).
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -18,9 +19,11 @@ export type ChordResult = { ok: true; svg: string } | { ok: false; error: string
 export type Instrument = "guitar" | "bass" | "piano" | "generic";
 
 const TIMEOUT_MS = 20_000;
+const EXIT_GRACE_MS = 1_000;
 const MAX_SVG_BYTES = 5 * 1024 * 1024;
 const MAX_LOG_BYTES = 64 * 1024;
 const MAX_ERROR_CHARS = 300;
+const MAX_SOURCE_CHARS = 20_000;
 const PRLIMIT = "/usr/bin/prlimit";
 const PRLIMIT_ARGS = ["--as=1073741824", "--fsize=10485760", "--core=0"];
 const PITCH = /^[A-G][#b]?-?\d$/;
@@ -43,33 +46,60 @@ const COMMANDS = new Set(
     .split(" "),
 );
 
-/** Returns an error message if `src` uses anything outside plain music syntax. */
+const MAX_REPEAT = 64;
+/** Repeat types that LilyPond expands into copies of the body. */
+const EXPANDING_REPEAT = new Set(["unfold", "percent", "tremolo"]);
+// Every control character except \n and \t (LilyPond also ends comments and lines at
+// \r, \f, ...), plus Unicode line/paragraph separators. Rejected, never normalised.
+const CONTROL = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/;
+
+/**
+ * Returns an error message if `src` uses anything outside plain music syntax.
+ *
+ * The scanner must never disagree with LilyPond's lexer about what is code. To keep that
+ * tractable it only accepts printable ASCII, \n and \t outside string literals, and it
+ * rejects comments (`%` and `%{ %}`) outright: LilyPond ends a line comment at \r as well
+ * as \n, and any such mismatch would hide code from this check.
+ */
 export function checkSource(src: string): string | null {
+  if (src.length > MAX_SOURCE_CHARS) return `Source is longer than ${MAX_SOURCE_CHARS} characters`;
+  if (CONTROL.test(src)) return "Control characters are not allowed";
   let depth = 0;
+  // Brace depth inside the body of an expanding \repeat, or null when not in one.
+  let repeatDepth: number | null = null;
   for (let i = 0; i < src.length; i++) {
     const c = src[i]!;
-    if (c === "%") {
-      if (src[i + 1] === "{") {
-        const end = src.indexOf("%}", i + 2);
-        if (end < 0) return "Unterminated block comment";
-        i = end + 1;
-      } else {
-        const end = src.indexOf("\n", i);
-        i = end < 0 ? src.length : end;
-      }
-    } else if (c === '"') {
+    if (c === '"') {
       i++;
       while (i < src.length && src[i] !== '"') i += src[i] === "\\" ? 2 : 1;
       if (i >= src.length) return "Unterminated string";
+    } else if (c === "%") {
+      return "Comments (%) are not allowed";
     } else if (c === "#" || c === "$") {
       return "Scheme code (# or $) is not allowed";
+    } else if (c > "~") {
+      return "Non-ASCII characters are only allowed inside strings";
     } else if (c === "{") {
       depth++;
     } else if (c === "}") {
       if (--depth < 0) return "Unbalanced braces";
+      if (repeatDepth !== null && depth < repeatDepth) repeatDepth = null;
     } else if (c === "\\") {
       const word = /^[A-Za-z]+(?:[-_][A-Za-z]+)*/.exec(src.slice(i + 1))?.[0];
-      if (word) {
+      if (word === "repeat") {
+        const m = /^\\repeat[ \t\n]+([a-z]+)[ \t\n]+(\d+)[ \t\n]*/.exec(src.slice(i));
+        if (!m) return "\\repeat needs a type and a count";
+        if (Number(m[2]) > MAX_REPEAT) return `\\repeat count must be at most ${MAX_REPEAT}`;
+        if (EXPANDING_REPEAT.has(m[1]!)) {
+          if (repeatDepth !== null) return `Nested \\repeat ${m[1]} is not allowed`;
+          const body = src.slice(i + m[0].length);
+          if (body.startsWith("{")) repeatDepth = depth + 1;
+          else if (body.startsWith("\\") || body.startsWith("<<")) {
+            return `\\repeat ${m[1]} body must be a single note or { ... }`;
+          }
+        }
+        i += m[0].length - 1;
+      } else if (word) {
         if (!COMMANDS.has(word)) return `\\${word.slice(0, 40)} is not allowed`;
         i += word.length;
       } else if (/[\\<>!()[\]0-9]/.test(src[i + 1] ?? "")) {
@@ -144,10 +174,31 @@ type RunResult = { ok: true; svgs: string[] } | { ok: false; error: string };
 /** Benign warning: `-dcrop` also asks for PNGs, which the SVG backend skips. */
 const IGNORED_WARNING = /ignoring unsupported formats/;
 
-async function runLilyPond(
+let active = 0;
+const waiting: (() => void)[] = [];
+
+/** Runs `fn` once fewer than LILYPOND_CONCURRENCY (default 2) LilyPond runs are active. */
+async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const limit = Math.max(1, Math.floor(Number(process.env.LILYPOND_CONCURRENCY)) || 2);
+  if (active < limit) active++;
+  else await new Promise<void>((resolve) => waiting.push(resolve)); // slot handed over
+  try {
+    return await fn();
+  } finally {
+    const next = waiting.shift();
+    if (next) next();
+    else active--;
+  }
+}
+
+function runLilyPond(ly: string, suffixes: (string | null)[], failOnWarning = false): Promise<RunResult> {
+  return withSlot(() => runLilyPondNow(ly, suffixes, failOnWarning));
+}
+
+async function runLilyPondNow(
   ly: string,
   suffixes: (string | null)[],
-  failOnWarning = false,
+  failOnWarning: boolean,
 ): Promise<RunResult> {
   const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "lilypond-"));
   try {
@@ -201,23 +252,40 @@ function run(
     };
     child.stdout.on("data", capture);
     child.stderr.on("data", capture);
-    let timedOut = false;
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const killGroup = () => {
       try {
         process.kill(-child.pid!, "SIGKILL");
       } catch {
-        // already exited
+        // group already gone
       }
+    };
+
+    let timedOut = false;
+    let settled = false;
+    let grace: NodeJS.Timeout | undefined;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup();
     }, TIMEOUT_MS);
+    const finish = (code: number | null, signal: string | null, stderr = log) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      clearTimeout(grace);
+      child.stdout.destroy();
+      child.stderr.destroy();
+      resolve({ code, signal, stderr, timedOut });
+    };
     child.on("error", (e) => {
-      clearTimeout(timer);
-      const msg = `error: could not start LilyPond (${(e as NodeJS.ErrnoException).code})`;
-      resolve({ code: null, signal: null, stderr: msg, timedOut });
+      finish(null, null, `error: could not start LilyPond (${(e as NodeJS.ErrnoException).code})`);
     });
-    child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      resolve({ code, signal, stderr: log, timedOut });
+    // `close` waits for stdout/stderr to end, which never happens if a process that left
+    // the group still holds them. So once LilyPond exits, kill whatever is left in its
+    // group and stop waiting for the pipes after a short grace period.
+    child.on("exit", (code, signal) => {
+      killGroup();
+      grace = setTimeout(() => finish(code, signal), EXIT_GRACE_MS);
     });
+    child.on("close", (code, signal) => finish(code, signal));
   });
 }

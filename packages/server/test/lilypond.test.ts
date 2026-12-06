@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseTuning } from "@songbook/format";
 import { afterAll, beforeAll, describe, expect, test } from "vitest";
-import { renderBlock, renderChordDiagram } from "../src/lilypond";
+import { checkSource, renderBlock, renderChordDiagram } from "../src/lilypond";
 
 const bin = process.env.LILYPOND_BIN ?? "lilypond";
 const lilypondAvailable = spawnSync(bin, ["--version"]).status === 0;
@@ -16,6 +16,127 @@ if (!lilypondAvailable) {
     `[lilypond.test] '${bin}' not found: skipping rendering tests (set LILYPOND_BIN or run packages/server/scripts/test-in-docker.sh)`,
   );
 }
+
+/** Points LILYPOND_BIN at a shell script for the tests in the current describe block. */
+function useFakeLilypond(script: (dir: string) => string): { dir: () => string } {
+  let dir = "";
+  let saved: string | undefined;
+  beforeAll(() => {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-lilypond-"));
+    const bin = path.join(dir, "lilypond");
+    fs.writeFileSync(bin, `#!/bin/sh\n${script(dir)}\n`, { mode: 0o755 });
+    saved = process.env.LILYPOND_BIN;
+    process.env.LILYPOND_BIN = bin;
+  });
+  afterAll(() => {
+    if (saved === undefined) delete process.env.LILYPOND_BIN;
+    else process.env.LILYPOND_BIN = saved;
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  return { dir: () => dir };
+}
+
+// Inputs that once slipped past checkSource or could desync it from LilyPond's lexer.
+// The fake LilyPond writes a marker file, so these prove nothing is ever spawned.
+describe("validator bypasses never reach LilyPond", () => {
+  const fake = useFakeLilypond((dir) => `touch ${dir}/ran`);
+  const ran = () => path.join(fake.dir(), "ran");
+
+  test("the marker works for valid input", async () => {
+    await renderBlock("generic", "c'4", standard);
+    expect(fs.existsSync(ran())).toBe(true);
+    fs.rmSync(ran());
+  });
+
+  test.each([
+    ["CR ends a % comment in LilyPond", `c'4 %\r#(system "echo PWNED > /tmp/pwned")`],
+    ["CR comment then Scheme", `%\r#(system "id")`],
+    ["CR comment closes the wrapper", `c'4 %\r} \\score { { c } } music = {`],
+    ["lone CR inside a comment", `c'4 % note\r\\include "/etc/passwd"\n`],
+    ["CRLF line ending", "c'4\r\nd'4"],
+    ["bare CR", "c'4\rd'4"],
+    ["NUL", "c'4\u0000d'4"],
+    ["form feed", "c'4\fd'4"],
+    ["vertical tab", "c'4\vd'4"],
+    ["U+0085 next line", "c'4\u0085d'4"],
+    ["U+2028 line separator", "c'4\u2028d'4"],
+    ["U+2029 paragraph separator", "c'4\u2029d'4"],
+    ["control char inside a string", `c'4^"a\rb"`],
+    ["non-ASCII after a backslash", "\\relative\u00e9 c' { c }"],
+    ["non-ASCII outside a string", "c'4 \u00e9"],
+    ["% line comment", "c'4 % note\n"],
+    ["%{ block comment %}", "%{ x %} c'4"],
+  ])("%s", async (_name, src) => {
+    fs.rmSync("/tmp/pwned", { force: true });
+    const r = await renderBlock("guitar", src, standard);
+    expect(r.ok).toBe(false);
+    expect(checkSource(src)).not.toBeNull();
+    expect(fs.existsSync(ran())).toBe(false);
+    expect(fs.existsSync("/tmp/pwned")).toBe(false);
+  });
+
+  test("non-ASCII inside a string is allowed", () => {
+    expect(checkSource(`c'4^"café"`)).toBeNull();
+  });
+
+  test("source longer than 20000 characters is rejected", async () => {
+    const r = await renderBlock("generic", "c'4 ".repeat(5001), standard);
+    expect(r).toEqual({ ok: false, error: "Source is longer than 20000 characters" });
+    expect(fs.existsSync(ran())).toBe(false);
+  });
+});
+
+describe("\\repeat limits", () => {
+  test.each([
+    `\\repeat unfold 65 { c'4 }`,
+    `\\repeat volta 1000 { c'4 }`,
+    `\\repeat unfold 2 { \\repeat unfold 2 { c'4 } }`,
+    `\\repeat unfold 2 { d'4 \\repeat percent 2 { c'4 } }`,
+    `\\repeat tremolo 8 \\repeat unfold 2 c'4`,
+    `\\repeat unfold 4 << { c'4 } >>`,
+    `\\repeat unfold { c'4 }`,
+  ])("rejects %s", (src) => {
+    expect(checkSource(src)).not.toBeNull();
+  });
+
+  test.each([
+    `\\repeat unfold 64 { c'4 }`,
+    `\\repeat unfold 2 { c'4 } \\repeat percent 2 { d'4 }`,
+    `\\repeat volta 2 { \\repeat unfold 4 { c'8 } }`,
+    `\\repeat tremolo 8 c'16`,
+  ])("allows %s", (src) => {
+    expect(checkSource(src)).toBeNull();
+  });
+});
+
+describe("concurrency limit", () => {
+  const fake = useFakeLilypond((dir) => `echo + >> ${dir}/log; sleep 0.3; echo - >> ${dir}/log`);
+  const maxConcurrent = () => {
+    let now = 0;
+    let max = 0;
+    for (const c of fs.readFileSync(path.join(fake.dir(), "log"), "utf8").split("\n")) {
+      if (c === "+") max = Math.max(max, ++now);
+      if (c === "-") now--;
+    }
+    fs.rmSync(path.join(fake.dir(), "log"));
+    return max;
+  };
+
+  test("runs at most 2 LilyPond processes at once by default", async () => {
+    await Promise.all(Array.from({ length: 6 }, () => renderBlock("generic", "c'4", standard)));
+    expect(maxConcurrent()).toBe(2);
+  });
+
+  test("LILYPOND_CONCURRENCY changes the limit", async () => {
+    process.env.LILYPOND_CONCURRENCY = "3";
+    try {
+      await Promise.all(Array.from({ length: 6 }, () => renderBlock("generic", "c'4", standard)));
+    } finally {
+      delete process.env.LILYPOND_CONCURRENCY;
+    }
+    expect(maxConcurrent()).toBe(3);
+  });
+});
 
 // These must be rejected before LilyPond ever runs, so they do not need it installed.
 describe("sandbox rejects unsafe input", () => {
@@ -106,10 +227,13 @@ describe.skipIf(!lilypondAvailable)("lilypond rendering", () => {
     expect(r.ok).toBe(false);
   });
 
-  // Under prlimit this either hits the 20 s timeout or the memory cap first.
-  test("runaway block is stopped", { timeout: 30_000 }, async () => {
+  // The largest expansion checkSource allows (64 x a ~20000-char body). Under prlimit
+  // this either hits the 20 s timeout or the memory cap first.
+  test("largest allowed repeat is stopped by time or memory limits", { timeout: 30_000 }, async () => {
+    const src = `\\repeat unfold 64 { ${"c'4 ".repeat(4990)}}`;
+    expect(checkSource(src)).toBeNull();
     const start = Date.now();
-    const r = await renderBlock("generic", `\\repeat unfold 200000 { c'4 }`, standard);
+    const r = await renderBlock("generic", src, standard);
     expect(r.ok).toBe(false);
     if (r.ok) return;
     expect(r.error).toMatch(/timed out|limit exceeded/);
@@ -117,30 +241,56 @@ describe.skipIf(!lilypondAvailable)("lilypond rendering", () => {
   });
 });
 
-// Deterministic timeout check with a fake LilyPond that never exits and leaves a child
-// behind, to prove the whole process group is killed.
-describe("timeout", () => {
-  let dir: string;
-  let saved: string | undefined;
-  beforeAll(() => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), "fake-lilypond-"));
-    const script = path.join(dir, "lilypond");
-    fs.writeFileSync(script, `#!/bin/sh\nsleep 1000 &\necho $! > ${dir}/child.pid\nwait\n`, { mode: 0o755 });
-    saved = process.env.LILYPOND_BIN;
-    process.env.LILYPOND_BIN = script;
-  });
+// A process that escapes the group with setsid() and keeps stdout/stderr open must not
+// hang the render or leak the temp dir.
+// The script waits for the setsid() so the group kill on exit cannot race it.
+const escape = (dir: string) =>
+  `perl -MPOSIX -e 'setsid(); open(F, ">", $ARGV[0]); close(F); sleep 1000' ${dir}/escaped.ready &`;
+
+describe("process cleanup", () => {
+  const fake = useFakeLilypond((dir) =>
+    [
+      `pwd > ${dir}/cwd`,
+      escape(dir),
+      `echo $! > ${dir}/escaped.pid`,
+      `while [ ! -e ${dir}/escaped.ready ]; do sleep 0.05; done`,
+      `if [ -e ${dir}/hang ]; then sleep 1000 & echo $! > ${dir}/child.pid; wait; fi`,
+    ].join("\n"),
+  );
+  const read = (name: string) => fs.readFileSync(path.join(fake.dir(), name), "utf8").trim();
+  const alive = (pid: number) => {
+    try {
+      process.kill(pid, 0);
+      return true;
+    } catch {
+      return false;
+    }
+  };
   afterAll(() => {
-    if (saved === undefined) delete process.env.LILYPOND_BIN;
-    else process.env.LILYPOND_BIN = saved;
-    fs.rmSync(dir, { recursive: true, force: true });
+    try {
+      process.kill(Number(read("escaped.pid")), "SIGKILL");
+    } catch {
+      // already gone
+    }
+  });
+
+  test("an escaped child holding the pipes does not hang the render", { timeout: 10_000 }, async () => {
+    const start = Date.now();
+    const r = await renderBlock("generic", "c'4", standard);
+    expect(r.ok).toBe(false);
+    expect(Date.now() - start).toBeLessThan(5_000);
+    expect(alive(Number(read("escaped.pid")))).toBe(true); // it really escaped
+    expect(fs.existsSync(read("cwd"))).toBe(false);
+    process.kill(Number(read("escaped.pid")), "SIGKILL");
   });
 
   test("never-terminating render times out and kills the process tree", { timeout: 30_000 }, async () => {
+    fs.writeFileSync(path.join(fake.dir(), "hang"), "");
     const start = Date.now();
     const r = await renderBlock("generic", "c'4", standard);
     expect(r).toEqual({ ok: false, error: "LilyPond timed out after 20 s" });
     expect(Date.now() - start).toBeLessThan(25_000);
-    const pid = Number(fs.readFileSync(path.join(dir, "child.pid"), "utf8"));
-    expect(() => process.kill(pid, 0)).toThrow();
+    expect(alive(Number(read("child.pid")))).toBe(false);
+    expect(fs.existsSync(read("cwd"))).toBe(false);
   });
 });
