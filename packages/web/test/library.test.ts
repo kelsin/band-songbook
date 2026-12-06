@@ -1,0 +1,114 @@
+// @vitest-environment jsdom
+import { render, screen, waitFor } from "@testing-library/svelte";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
+import { api } from "../src/lib/api";
+import { type Me, openLibrary, type SongRecord } from "../src/lib/db";
+import { listSongs } from "../src/lib/library";
+import { addView, builtInViews, listSavedViews, removeView } from "../src/lib/smartViews";
+import AdminPage from "../src/routes/admin/+page.svelte";
+import PlaylistView from "../src/lib/components/PlaylistView.svelte";
+
+const song = (id: string, title: string, extra: { artist?: string; tuning?: string; tags?: string; archived?: boolean } = {}): SongRecord => ({
+  id,
+  version: 1,
+  renders: null,
+  source: `---\ntitle: ${title}\n${extra.artist ? `artist: ${extra.artist}\n` : ""}${extra.tuning ? `tuning: ${extra.tuning}\n` : ""}${extra.tags ? `tags: [${extra.tags}]\n` : ""}${extra.archived ? "archived: true\n" : ""}---\n\n## Intro\nhello\n`,
+});
+
+const records = [
+  song("1", "zebra", { artist: "Stripes", tuning: "Drop D", tags: "learning" }),
+  song("2", "Apple", { artist: "Fruit" }),
+  song("3", "Old Song", { archived: true, tags: "current" }),
+  song("4", "Bravo", { tuning: "D2 A2 D3 G3 A3 D4" }),
+];
+
+describe("listSongs", () => {
+  test("default excludes archived and sorts by title case-insensitively", () => {
+    expect(listSongs(records).map((s) => s.title)).toEqual(["Apple", "Bravo", "zebra"]);
+  });
+  test("show archived includes them", () => {
+    expect(listSongs(records, { showArchived: true }).map((s) => s.title)).toContain("Old Song");
+  });
+  test("query matches title, artist and tag case-insensitively", () => {
+    expect(listSongs(records, { query: "APP" }).map((s) => s.id)).toEqual(["2"]);
+    expect(listSongs(records, { query: "stripes" }).map((s) => s.id)).toEqual(["1"]);
+    expect(listSongs(records, { query: "Learn" }).map((s) => s.id)).toEqual(["1"]);
+  });
+  test("tuning smart view matches by pitches, not name", () => {
+    const view = { all: [{ field: "tuning" as const, op: "is" as const, value: "Drop D" }] };
+    expect(listSongs(records, { view }).map((s) => s.id)).toEqual(["1"]);
+    const builtin = builtInViews(listSongs(records, { showArchived: true })).map((v) => v.name);
+    expect(builtin).toContain("Tuning: Drop D");
+    expect(builtin).toContain("Learning");
+    expect(builtin).toContain("Currently practising");
+  });
+  test("playlist restricts to ids", () => {
+    expect(listSongs(records, { playlist: ["2", "1"] }).map((s) => s.id)).toEqual(["2", "1"]);
+  });
+});
+
+describe("smart views storage", () => {
+  beforeEach(() => localStorage.clear());
+  test("corrupt JSON gives empty list", () => {
+    localStorage.setItem("songbook.smartViews", "{nope");
+    expect(listSavedViews()).toEqual([]);
+  });
+  test("add and remove", () => {
+    addView({ name: "x", filter: { all: [] } });
+    expect(listSavedViews().map((v) => v.name)).toEqual(["x"]);
+    removeView("x");
+    expect(listSavedViews()).toEqual([]);
+  });
+});
+
+describe("api", () => {
+  const status = (code: number) => vi.fn(async () => new Response("{}", { status: code })) as unknown as typeof fetch;
+  test("maps statuses", async () => {
+    expect(await api.archive("1", true, status(401))).toEqual({ ok: false, reason: "unauthorized" });
+    expect(await api.archive("1", true, status(403))).toEqual({ ok: false, reason: "forbidden" });
+    expect(await api.archive("1", true, status(409))).toEqual({ ok: false, reason: "conflict" });
+    expect(await api.archive("1", true, status(500))).toEqual({ ok: false, reason: "error" });
+    expect(await api.archive("1", true, status(200))).toEqual({ ok: true, data: {} });
+  });
+  test("network error is offline and leaves the cache untouched", async () => {
+    const db = await openLibrary("songbook");
+    await db.put("songs", records[0]!);
+    db.close();
+    const boom = vi.fn(async () => {
+      throw new TypeError("network");
+    }) as unknown as typeof fetch;
+    expect(await api.archive("1", true, boom)).toEqual({ ok: false, reason: "offline" });
+    const again = await openLibrary("songbook");
+    expect((await again.get("songs", "1"))?.source).toBe(records[0]!.source);
+    again.close();
+  });
+});
+
+async function seed(me: Me, playlists: { id: string; name: string; songIds: string[] }[] = []) {
+  const db = await openLibrary();
+  await Promise.all([db.clear("songs"), db.clear("playlists"), db.clear("meta")]);
+  await db.put("meta", me, "me");
+  for (const s of records) await db.put("songs", s);
+  for (const p of playlists) await db.put("playlists", p);
+  db.close();
+}
+
+describe("components", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  test("admin page makes no API calls for a non-admin", async () => {
+    const spy = vi.fn();
+    vi.stubGlobal("fetch", spy);
+    await seed({ id: "u", name: "U", isAdmin: false, roles: [] });
+    render(AdminPage);
+    await screen.findByText("Admins only");
+    expect(spy).not.toHaveBeenCalled();
+  });
+
+  test("playlist with an unknown song id shows (song not synced)", async () => {
+    await seed({ id: "u", name: "U", isAdmin: false, roles: [] }, [{ id: "p", name: "Set", songIds: ["2", "ghost"] }]);
+    render(PlaylistView, { id: "p" });
+    await screen.findByText("(song not synced)");
+    await waitFor(() => expect(screen.getByRole("link", { name: "Apple" })).toBeTruthy());
+  });
+});
