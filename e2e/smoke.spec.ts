@@ -1,9 +1,11 @@
 // End-to-end smoke test against the real Docker image (see e2e/run.sh): sign in through the
-// OIDC stub, claim admin with the setup token, create a song with a guitar block, see the
-// staff and then the tab, sync, go offline, reload, and still read the song.
+// OIDC stub, claim admin with the setup token on the finish-sign-in screen, create a song
+// with a guitar block, see the staff and then the tab, sync, go offline, reload, and still
+// read the song. Then a second identity joins through an invite link.
 import { expect, test } from "@playwright/test";
 
 const SETUP_TOKEN = process.env.SONGBOOK_SETUP_TOKEN ?? "";
+const STUB_URL = process.env.E2E_STUB_URL ?? "https://localhost:9443";
 const TITLE = "E2E Smoke Song";
 const SONG = [
   "---",
@@ -18,7 +20,7 @@ const SONG = [
   "",
 ].join("\n");
 
-test("claim admin, create a song, read it offline", async ({ page, context }) => {
+test("claim admin, create a song, read it offline, invite a member", async ({ page, context, browser }) => {
   expect(SETUP_TOKEN.length).toBeGreaterThanOrEqual(32);
 
   const cspViolations: string[] = [];
@@ -32,13 +34,17 @@ test("claim admin, create a song, read it offline", async ({ page, context }) =>
   expect(shell.headers()["content-security-policy"]).toContain("script-src 'self'");
   expect(shell.headers()["x-content-type-options"]).toBe("nosniff");
 
-  // Sign in through the OIDC stub (it approves at once) and claim admin. The web app has no
-  // setup screen yet, so the claim is posted from the browser context, sharing its cookies.
-  const login = await context.request.get("/auth/login");
-  expect(login.status()).toBe(200);
-  const claim = await context.request.post("/api/setup", { data: { token: SETUP_TOKEN } });
-  expect(claim.status()).toBe(200);
-  expect((await claim.json()).user.isAdmin).toBe(true);
+  // First visit: no session, so the app signs in through the OIDC stub (which approves at
+  // once) and lands on the finish-sign-in screen, where the setup token makes us admin.
+  await page.goto("/");
+  await expect(page.getByRole("heading", { name: "Finish signing in" })).toBeVisible();
+  const tokenField = page.getByLabel("Setup token");
+  await tokenField.fill("wrong-token-wrong-token-wrong-token-0000");
+  await page.getByRole("button", { name: "Become admin" }).click();
+  await expect(page.getByRole("alert")).toHaveText("That setup token is not correct.");
+  await tokenField.fill(SETUP_TOKEN);
+  await page.getByRole("button", { name: "Become admin" }).click();
+  await expect(page.getByRole("link", { name: "Admin" })).toBeVisible();
 
   // Create the song in the editor.
   await page.goto("/songs/new");
@@ -79,8 +85,34 @@ test("claim admin, create a song, read it offline", async ({ page, context }) =>
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
   await expect(page.getByText("Offline: showing the cached library.")).toBeVisible();
   await expect(notation).toBeVisible();
+  const offlineStaff = await notation.innerHTML();
   await tabButton.click();
+  await expect(tabButton).toHaveAttribute("aria-pressed", "true");
   await expect(notation).toBeVisible();
+  expect(await notation.innerHTML()).not.toBe(offlineStaff);
+  expect(cspViolations).toEqual([]);
 
+  // Back online: the admin creates an invite link, and a second identity joins with it.
+  await context.setOffline(false);
+  await page.goto("/admin");
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  const inviteUrl = await page.getByLabel("Invite link").inputValue();
+  expect(inviteUrl).toMatch(/\/invite\/[^/]+$/);
+
+  const who = await context.request.post(`${STUB_URL}/e2e/identity`, { data: { sub: "e2e-member", name: "E2E Member" } });
+  expect(who.status()).toBe(204);
+  const member = await browser.newContext({ ignoreHTTPSErrors: true });
+  try {
+    const page2 = await member.newPage();
+    page2.on("console", (msg) => {
+      if (/Content Security Policy/i.test(msg.text())) cspViolations.push(msg.text());
+    });
+    await page2.goto(inviteUrl);
+    await expect(page2.getByRole("navigation")).toContainText(/1 song\s*· synced/);
+    await expect(page2.getByRole("link", { name: "Admin" })).toHaveCount(0);
+    await expect(page2.getByRole("link", { name: TITLE })).toBeVisible();
+  } finally {
+    await member.close();
+  }
   expect(cspViolations).toEqual([]);
 });

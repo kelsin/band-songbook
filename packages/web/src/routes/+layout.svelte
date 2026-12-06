@@ -1,11 +1,16 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import { get } from "svelte/store";
+  import FinishSignIn from "../lib/components/FinishSignIn.svelte";
   import { getMeta, openLibrary } from "../lib/db";
+  import { decideScreen, fetchMe, inviteCodeFromPath, rememberInviteCode } from "../lib/session";
   import { cacheVersion, failureText, lastResult, refreshStatus, runSync, status, syncing } from "../lib/syncState";
 
   let { children } = $props();
   const LOGIN = "/auth/login";
   let isAdmin = $state(false);
+  /** Set when signed in with OIDC but not yet a member: show the claim/invite screen. */
+  let pendingName = $state<string | null>(null);
 
   async function loadAdmin(): Promise<void> {
     const db = await openLibrary();
@@ -16,15 +21,31 @@
     }
   }
 
+  async function start(): Promise<void> {
+    // An invite link: keep the code across the sign-in round trip (the callback lands on /).
+    const code = inviteCodeFromPath(location.pathname);
+    if (code) rememberInviteCode(sessionStorage, code);
+    await refreshStatus();
+    const me = await fetchMe();
+    const screen = decideScreen(me, { hasCache: !!get(status)?.songCount, onInvite: code !== null });
+    if (screen === "login") return location.assign(LOGIN);
+    if (screen === "finishSignIn" && me.kind === "pending") {
+      pendingName = me.name;
+      return;
+    }
+    const r = await runSync("ifStale");
+    if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) location.assign(LOGIN);
+  }
+
   onMount(() => {
-    void refreshStatus().then(async () => {
-      const r = await runSync("ifStale");
-      if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) location.assign(LOGIN);
-    });
+    void start();
     return cacheVersion.subscribe(() => void loadAdmin());
   });
 </script>
 
+{#if pendingName !== null}
+  <FinishSignIn name={pendingName} />
+{:else}
 <nav>
   <a href="/">Library</a>
   <a href="/playlists">Playlists</a>
@@ -53,6 +74,7 @@
 {/if}
 
 {@render children()}
+{/if}
 
 <style>
   nav {

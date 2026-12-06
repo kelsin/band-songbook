@@ -74,7 +74,7 @@ docker run -d --name "$name" \
   -e NODE_EXTRA_CA_CERTS=/e2e/ca.pem -v "$work/ca.pem:/e2e/ca.pem:ro" \
   --add-host host.docker.internal:host-gateway \
   -v "$volume:/data" \
-  --user node --read-only --tmpfs /tmp:size=256m,mode=1777 \
+  --user node --read-only --tmpfs /tmp:size=256m,mode=1777,noexec,nosuid,nodev \
   --cap-drop ALL --security-opt no-new-privileges:true --memory 2g --pids-limit 256 \
   "$image" >/dev/null
 
@@ -93,9 +93,10 @@ docker exec "$name" sh -ec '
   test "$(id -u)" != 0
   ! touch /app/.rw-check 2>/dev/null
   grep -q "^CapEff:[[:space:]]*0*$" /proc/self/status
+  grep " /tmp " /proc/mounts | grep -q noexec
   lilypond --version | head -1
-  echo "container checks: LILYPOND_REQUIRE_LIMITS=1, prlimit present, uid $(id -u), read-only rootfs, no capabilities"
+  echo "container checks: LILYPOND_REQUIRE_LIMITS=1, prlimit present, uid $(id -u), read-only rootfs, noexec /tmp, no capabilities"
 '
 
 pnpm exec playwright install chromium
-pnpm exec playwright test -c e2e/playwright.config.ts "$@"
+E2E_STUB_URL="https://localhost:$stub_port" pnpm exec playwright test -c e2e/playwright.config.ts "$@"

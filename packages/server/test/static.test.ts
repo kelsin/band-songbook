@@ -134,10 +134,14 @@ describe("contentSecurityPolicy", () => {
       [
         "default-src 'self'",
         `script-src 'self' ${hash(SCRIPT)}`,
-        "style-src 'self' 'unsafe-inline'",
+        "style-src 'self'",
+        "style-src-attr 'unsafe-inline'",
         "frame-src 'none'",
+        "frame-ancestors 'none'",
         "img-src 'self' data:",
         "object-src 'none'",
+        "base-uri 'self'",
+        "form-action 'self'",
       ].join("; "),
     );
   });

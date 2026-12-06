@@ -10,10 +10,11 @@
  * - Every response carries a Content-Security-Policy, X-Content-Type-Options and
  *   Referrer-Policy. SvelteKit's adapter-static puts its bootstrap in an inline
  *   <script>, so script-src allows exactly that script by SHA-256 hash, computed
- *   from index.html at startup, rather than 'unsafe-inline'. style-src does allow
- *   'unsafe-inline': SvelteKit's runtime route announcer and app.html's wrapper div
- *   use inline style attributes. Inline CSS cannot run script; song SVGs are
- *   sanitised client-side and keep no style attributes anyway.
+ *   from index.html at startup, rather than 'unsafe-inline'. Stylesheets must come
+ *   from 'self', but style *attributes* are allowed (style-src-attr 'unsafe-inline'):
+ *   SvelteKit's runtime route announcer and app.html's wrapper div use them. Inline
+ *   CSS cannot run script; song SVGs are sanitised client-side and keep no style
+ *   attributes anyway. frame-ancestors 'none' stops other sites framing the app.
  */
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -32,10 +33,14 @@ export function contentSecurityPolicy(indexHtml: string): string {
   return [
     "default-src 'self'",
     ["script-src 'self'", ...new Set(scripts)].join(" "),
-    "style-src 'self' 'unsafe-inline'",
+    "style-src 'self'",
+    "style-src-attr 'unsafe-inline'",
     "frame-src 'none'",
+    "frame-ancestors 'none'",
     "img-src 'self' data:",
     "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
   ].join("; ");
 }
 

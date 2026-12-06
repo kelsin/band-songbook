@@ -1,5 +1,6 @@
 // Minimal OIDC provider for the e2e smoke test only: discovery, authorize (approves at once
-// as one fixed user), token (authorization code + PKCE S256), and JWKS. Never use elsewhere.
+// as the current identity), token (authorization code + PKCE S256), and JWKS. Never use
+// elsewhere. POST /e2e/identity {"sub","name"} switches the identity for later logins.
 //
 // The server in the container reaches the stub at ISSUER (back channel: discovery, token,
 // JWKS); the browser on the host reaches the authorize endpoint at BROWSER_BASE.
@@ -23,13 +24,14 @@ const KID = "e2e";
 const jwk = { ...publicKey.export({ format: "jwk" }), kid: KID, use: "sig", alg: "RS256" };
 const b64 = (v) => Buffer.from(typeof v === "string" ? v : JSON.stringify(v)).toString("base64url");
 
-/** code -> { clientId, redirectUri, nonce, challenge } */
+/** code -> { redirectUri, nonce, challenge, identity } */
 const codes = new Map();
+let identity = { sub: "e2e-admin", name: "E2E Admin" };
 
-function idToken(nonce) {
+function idToken(nonce, who) {
   const now = Math.floor(Date.now() / 1000);
   const head = b64({ alg: "RS256", typ: "JWT", kid: KID });
-  const body = b64({ iss: ISSUER, sub: "e2e-admin", aud: CLIENT_ID, iat: now, exp: now + 300, nonce, name: "E2E Admin" });
+  const body = b64({ iss: ISSUER, sub: who.sub, aud: CLIENT_ID, iat: now, exp: now + 300, nonce, name: who.name });
   const sig = crypto.sign("sha256", Buffer.from(`${head}.${body}`), privateKey).toString("base64url");
   return `${head}.${body}.${sig}`;
 }
@@ -83,6 +85,7 @@ const server = https.createServer(
         redirectUri: q.get("redirect_uri"),
         nonce: q.get("nonce"),
         challenge: q.get("code_challenge"),
+        identity,
       });
       const back = new URL(q.get("redirect_uri"));
       back.searchParams.set("code", code);
@@ -108,8 +111,15 @@ const server = https.createServer(
         access_token: crypto.randomBytes(16).toString("base64url"),
         token_type: "Bearer",
         expires_in: 300,
-        id_token: idToken(grant.nonce),
+        id_token: idToken(grant.nonce, grant.identity),
       });
+    }
+    if (req.method === "POST" && url.pathname === "/e2e/identity") {
+      let body = "";
+      for await (const chunk of req) body += chunk;
+      const { sub, name } = JSON.parse(body);
+      identity = { sub: String(sub), name: String(name) };
+      return send(res, 204);
     }
     send(res, 404, { error: "not_found" });
   },
