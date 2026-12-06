@@ -31,6 +31,7 @@
     <p>Song not found. It may not have synced yet.</p>
     <a href="/">Back to the library</a>
   {:else}
+    <a href={`/songs/${encodeURIComponent(state.record.id)}/edit`}>Edit</a>
     <Reader record={state.record} roles={state.roles} mine={state.mine} />
   {/if}
 </main>

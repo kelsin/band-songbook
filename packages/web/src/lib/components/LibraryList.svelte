@@ -75,6 +75,7 @@
 
 <main>
   <h1>Band Songbook</h1>
+  <a href="/songs/new">New song</a>
 
   <input type="search" placeholder="Search title, artist or tag" aria-label="Search" bind:value={query} />
   <label><input type="checkbox" bind:checked={showArchived} /> Show archived</label>
