@@ -1,4 +1,5 @@
 import { sameTuning, type SongMeta } from "@songbook/format";
+import type { Setlist } from "./db";
 
 /** `song` is undefined when the entry's song is not in the cache. */
 export type SetlistEntry = { song: SongMeta | undefined; note?: string };
@@ -48,4 +49,44 @@ export function formatClock(seconds: number): string {
   const mm = String(Math.floor((s % 3600) / 60)).padStart(h > 0 ? 2 : 1, "0");
   const ss = String(s % 60).padStart(2, "0");
   return h > 0 ? `${h}:${mm}:${ss}` : `${mm}:${ss}`;
+}
+
+// ---- editing (each returns a new array; the caller saves the whole set list) ----
+
+export type Entry = Setlist["entries"][number];
+/** Request body of POST and PUT /api/setlists. */
+export type SetlistBody = { name: string; date?: string; venue?: string; entries: Entry[] };
+
+export const addEntry = (entries: Entry[], songId: string): Entry[] => [...entries, { songId }];
+
+/** Swap entry `i` with its neighbour `i + d`; out of range changes nothing. */
+export function moveEntry(entries: Entry[], i: number, d: -1 | 1): Entry[] {
+  const out = [...entries];
+  const j = i + d;
+  if (i < 0 || i >= out.length || j < 0 || j >= out.length) return out;
+  [out[i], out[j]] = [out[j]!, out[i]!];
+  return out;
+}
+
+export const removeEntry = (entries: Entry[], i: number): Entry[] => entries.filter((_, j) => j !== i);
+
+const entry = (songId: string, note: string | undefined): Entry => {
+  const n = note?.trim();
+  return n ? { songId, note: n } : { songId };
+};
+
+/** A blank note removes it. */
+export const setNote = (entries: Entry[], i: number, note: string): Entry[] =>
+  entries.map((e, j) => (j === i ? entry(e.songId, note) : e));
+
+/** Trimmed, with blank date/venue/notes left out and nothing the server would reject. */
+export function setlistBody(s: { name: string; date?: string; venue?: string; entries: Entry[] }): SetlistBody {
+  const date = s.date?.trim();
+  const venue = s.venue?.trim();
+  return {
+    name: s.name.trim(),
+    ...(date && { date }),
+    ...(venue && { venue }),
+    entries: s.entries.map((e) => entry(e.songId, e.note)),
+  };
 }

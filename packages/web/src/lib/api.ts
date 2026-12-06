@@ -1,3 +1,5 @@
+import type { SetlistBody } from "./setlist";
+
 export type ApiResult<T> =
   | { ok: true; data: T }
   | { ok: false; reason: "offline" | "unauthorized" | "conflict" | "forbidden" | "error" };
@@ -39,6 +41,10 @@ export const api = {
   savePlaylist: (playlistId: string, name: string, songIds: string[], f?: typeof fetch) =>
     call<unknown>("PUT", `/api/playlists/${id(playlistId)}`, { name, songIds }, f),
   deletePlaylist: (playlistId: string, f?: typeof fetch) => call<void>("DELETE", `/api/playlists/${id(playlistId)}`, undefined, f),
+  createSetlist: (body: SetlistBody, f?: typeof fetch) => call<{ id: string }>("POST", "/api/setlists", body, f),
+  saveSetlist: (setlistId: string, body: SetlistBody, f?: typeof fetch) =>
+    call<unknown>("PUT", `/api/setlists/${id(setlistId)}`, body, f),
+  deleteSetlist: (setlistId: string, f?: typeof fetch) => call<void>("DELETE", `/api/setlists/${id(setlistId)}`, undefined, f),
   users: (f?: typeof fetch) => call<{ users: User[] }>("GET", "/api/users", undefined, f),
   roles: (f?: typeof fetch) => call<{ roles: string[] }>("GET", "/api/roles", undefined, f),
   defineRole: (name: string, f?: typeof fetch) => call<{ roles: string[] }>("POST", "/api/roles", { name }, f),

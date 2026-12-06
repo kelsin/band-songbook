@@ -108,6 +108,19 @@ describe("api", () => {
     expect(await api.archive("1", true, status(500))).toEqual({ ok: false, reason: "error" });
     expect(await api.archive("1", true, status(200))).toEqual({ ok: true, data: {} });
   });
+  test("set list calls match the server's routes and bodies", async () => {
+    const f = vi.fn(async () => new Response('{"id":"s1"}', { status: 201 })) as unknown as typeof fetch;
+    const body = { name: "Gig", date: "2026-12-24", entries: [{ songId: "a", note: "n" }] };
+    expect(await api.createSetlist(body, f)).toEqual({ ok: true, data: { id: "s1" } });
+    await api.saveSetlist("s 1", body, f);
+    await api.deleteSetlist("s1", f);
+    const calls = vi.mocked(f).mock.calls.map(([url, init]) => [url, init?.method, init?.body && JSON.parse(init.body as string)]);
+    expect(calls).toEqual([
+      ["/api/setlists", "POST", body],
+      ["/api/setlists/s%201", "PUT", body],
+      ["/api/setlists/s1", "DELETE", undefined],
+    ]);
+  });
   test("network error is offline and leaves the cache untouched", async () => {
     const db = await openLibrary("songbook");
     await db.put("songs", records[0]!);

@@ -1,6 +1,18 @@
 import { parseSong, type SongMeta } from "@songbook/format";
 import { describe, expect, test } from "vitest";
-import { elapsedMs, formatClock, newTimer, pauseTimer, startTimer, summarizeSetlist } from "../src/lib/setlist";
+import {
+  addEntry,
+  elapsedMs,
+  formatClock,
+  moveEntry,
+  newTimer,
+  pauseTimer,
+  removeEntry,
+  setlistBody,
+  setNote,
+  startTimer,
+  summarizeSetlist,
+} from "../src/lib/setlist";
 
 const meta = (extra: { tuning?: string; duration?: number } = {}): SongMeta => {
   const r = parseSong(
@@ -72,5 +84,43 @@ describe("formatClock", () => {
     expect(formatClock(3599)).toBe("59:59");
     expect(formatClock(3600)).toBe("1:00:00");
     expect(formatClock(3725)).toBe("1:02:05");
+  });
+});
+
+describe("editing entries", () => {
+  const e = [{ songId: "a" }, { songId: "b", note: "capo 2" }, { songId: "c" }];
+  test("addEntry appends, and the same song may appear twice", () => {
+    expect(addEntry(e, "a")).toEqual([...e, { songId: "a" }]);
+    expect(e).toHaveLength(3);
+  });
+  test("moveEntry swaps with a neighbour and keeps notes with their entry", () => {
+    expect(moveEntry(e, 1, -1)).toEqual([{ songId: "b", note: "capo 2" }, { songId: "a" }, { songId: "c" }]);
+    expect(moveEntry(e, 1, 1)).toEqual([{ songId: "a" }, { songId: "c" }, { songId: "b", note: "capo 2" }]);
+  });
+  test("moveEntry past either end changes nothing", () => {
+    expect(moveEntry(e, 0, -1)).toEqual(e);
+    expect(moveEntry(e, 2, 1)).toEqual(e);
+  });
+  test("removeEntry removes only that position", () => {
+    expect(removeEntry([...e, { songId: "a" }], 0)).toEqual([{ songId: "b", note: "capo 2" }, { songId: "c" }, { songId: "a" }]);
+  });
+  test("setNote trims, and a blank note removes it", () => {
+    expect(setNote(e, 0, "  segue  ")[0]).toEqual({ songId: "a", note: "segue" });
+    expect(setNote(e, 1, "   ")[1]).toEqual({ songId: "b" });
+    expect(e[1]).toEqual({ songId: "b", note: "capo 2" });
+  });
+});
+
+describe("setlistBody", () => {
+  test("matches the server's shape: trimmed, blanks left out, no id or extra entry fields", () => {
+    const cached = {
+      id: "x",
+      name: " Gig ",
+      date: " ",
+      venue: " Pub ",
+      entries: [{ songId: "a", note: "" }, { songId: "b", note: " n ", extra: 1 } as never],
+    };
+    const body = setlistBody(cached);
+    expect(body).toEqual({ name: "Gig", venue: "Pub", entries: [{ songId: "a" }, { songId: "b", note: "n" }] });
   });
 });
