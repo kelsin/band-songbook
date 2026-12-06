@@ -7,7 +7,8 @@
 // allowlisted `\commands`, balanced braces so it cannot escape its wrapper). The process
 // then runs with no shell, a scrubbed env, a fresh temp dir, a 20 s process-group kill,
 // capped stdout/stderr and SVG sizes, at most LILYPOND_CONCURRENCY runs at once, and on
-// Linux `prlimit` memory/file-size limits (macOS has no per-process memory cap here).
+// Linux `prlimit` memory/file-size limits. Elsewhere there is no memory cap, so production
+// sets LILYPOND_REQUIRE_LIMITS=1 to refuse to render without one.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +25,7 @@ const MAX_SVG_BYTES = 5 * 1024 * 1024;
 const MAX_LOG_BYTES = 64 * 1024;
 const MAX_ERROR_CHARS = 300;
 const MAX_SOURCE_CHARS = 20_000;
-const PRLIMIT = "/usr/bin/prlimit";
+const DEFAULT_PRLIMIT = "/usr/bin/prlimit";
 const PRLIMIT_ARGS = ["--as=1073741824", "--fsize=10485760", "--core=0"];
 const PITCH = /^[A-G][#b]?-?\d$/;
 
@@ -46,9 +47,20 @@ const COMMANDS = new Set(
     .split(" "),
 );
 
-const MAX_REPEAT = 64;
-/** Repeat types that LilyPond expands into copies of the body. */
-const EXPANDING_REPEAT = new Set(["unfold", "percent", "tremolo"]);
+// Amplification budget. LilyPond memory grows with the expanded music length, so every
+// construct that multiplies length is bounded by counting, not by tracking structure
+// (structure tracking was bypassed via \alternative):
+// - at most MAX_REPEATS `\repeat`s per source, and the sum and the product of their
+//   counts are each at most MAX_FACTOR (product bounds any nesting);
+// - duration multipliers `*N` / `*N/M` need N, M <= MAX_FACTOR and cannot be chained;
+// - `\tuplet n/d` and `\times n/d` may only shrink durations (scale <= 1), so nesting
+//   them cannot lengthen the music.
+const MAX_REPEATS = 4;
+const MAX_FACTOR = 64;
+const WS = "[ \\t\\n]*";
+const REPEAT = new RegExp(`^\\\\repeat[ \\t\\n]+[a-z]+[ \\t\\n]+(\\d+)`);
+const TUPLET = new RegExp(`^\\\\(tuplet|times)${WS}(\\d+)${WS}/${WS}(\\d+)`);
+const MULTIPLIER = new RegExp(`^\\*${WS}(\\d+)(?:${WS}/${WS}(\\d+))?`);
 // Every control character except \n and \t (LilyPond also ends comments and lines at
 // \r, \f, ...), plus Unicode line/paragraph separators. Rejected, never normalised.
 const CONTROL = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F\u2028\u2029]/;
@@ -65,8 +77,9 @@ export function checkSource(src: string): string | null {
   if (src.length > MAX_SOURCE_CHARS) return `Source is longer than ${MAX_SOURCE_CHARS} characters`;
   if (CONTROL.test(src)) return "Control characters are not allowed";
   let depth = 0;
-  // Brace depth inside the body of an expanding \repeat, or null when not in one.
-  let repeatDepth: number | null = null;
+  let repeats = 0;
+  let repeatSum = 0;
+  let repeatProduct = 1;
   for (let i = 0; i < src.length; i++) {
     const c = src[i]!;
     if (c === '"') {
@@ -83,20 +96,37 @@ export function checkSource(src: string): string | null {
       depth++;
     } else if (c === "}") {
       if (--depth < 0) return "Unbalanced braces";
-      if (repeatDepth !== null && depth < repeatDepth) repeatDepth = null;
+    } else if (c === "*") {
+      const m = MULTIPLIER.exec(src.slice(i));
+      if (!m) return "* must be followed by a number";
+      const den = Number(m[2] ?? 1);
+      if (Number(m[1]) > MAX_FACTOR || den > MAX_FACTOR || den < 1) {
+        return `Duration multipliers must be at most ${MAX_FACTOR}`;
+      }
+      i += m[0].length;
+      if (new RegExp(`^${WS}\\*`).test(src.slice(i))) return "Chained duration multipliers are not allowed";
+      i--;
     } else if (c === "\\") {
       const word = /^[A-Za-z]+(?:[-_][A-Za-z]+)*/.exec(src.slice(i + 1))?.[0];
       if (word === "repeat") {
-        const m = /^\\repeat[ \t\n]+([a-z]+)[ \t\n]+(\d+)[ \t\n]*/.exec(src.slice(i));
+        const m = REPEAT.exec(src.slice(i));
         if (!m) return "\\repeat needs a type and a count";
-        if (Number(m[2]) > MAX_REPEAT) return `\\repeat count must be at most ${MAX_REPEAT}`;
-        if (EXPANDING_REPEAT.has(m[1]!)) {
-          if (repeatDepth !== null) return `Nested \\repeat ${m[1]} is not allowed`;
-          const body = src.slice(i + m[0].length);
-          if (body.startsWith("{")) repeatDepth = depth + 1;
-          else if (body.startsWith("\\") || body.startsWith("<<")) {
-            return `\\repeat ${m[1]} body must be a single note or { ... }`;
-          }
+        const count = Number(m[1]);
+        if (count < 1) return "\\repeat count must be at least 1"; // 0 would zero the product
+        repeatSum += count;
+        repeatProduct *= count;
+        if (++repeats > MAX_REPEATS) return `At most ${MAX_REPEATS} \\repeat commands are allowed`;
+        if (repeatSum > MAX_FACTOR || repeatProduct > MAX_FACTOR) {
+          return `\\repeat counts must add up to and multiply to at most ${MAX_FACTOR}`;
+        }
+        i += m[0].length - 1;
+      } else if (word === "tuplet" || word === "times") {
+        const m = TUPLET.exec(src.slice(i));
+        if (!m) return `\\${word} needs a fraction`;
+        const [n, d] = [Number(m[2]), Number(m[3])];
+        const scale = word === "tuplet" ? d / n : n / d;
+        if (n < 1 || d < 1 || scale > 1 || n > MAX_FACTOR || d > MAX_FACTOR) {
+          return `\\${word} may only shrink durations, with numbers up to ${MAX_FACTOR}`;
         }
         i += m[0].length - 1;
       } else if (word) {
@@ -191,7 +221,17 @@ async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
   }
 }
 
+/** prlimit path (LILYPOND_PRLIMIT overrides it) if memory limits can be applied, else null. */
+function prlimitPath(): string | null {
+  const p = process.env.LILYPOND_PRLIMIT ?? DEFAULT_PRLIMIT;
+  return process.platform === "linux" && fs.existsSync(p) ? p : null;
+}
+
 function runLilyPond(ly: string, suffixes: (string | null)[], failOnWarning = false): Promise<RunResult> {
+  // LILYPOND_REQUIRE_LIMITS=1 (production) fails closed when memory limits are unavailable.
+  if (process.env.LILYPOND_REQUIRE_LIMITS === "1" && !prlimitPath()) {
+    return Promise.resolve({ ok: false, error: "memory limits unavailable" });
+  }
   return withSlot(() => runLilyPondNow(ly, suffixes, failOnWarning));
 }
 
@@ -205,8 +245,8 @@ async function runLilyPondNow(
     await fs.promises.writeFile(path.join(dir, "in.ly"), ly);
     const bin = process.env.LILYPOND_BIN ?? "lilypond";
     const lyArgs = ["--svg", "-dcrop", "-dno-print-pages", "-dno-point-and-click", "-o", "out", "in.ly"];
-    const useLimit = process.platform === "linux" && fs.existsSync(PRLIMIT);
-    const [cmd, args] = useLimit ? [PRLIMIT, [...PRLIMIT_ARGS, "--", bin, ...lyArgs]] : [bin, lyArgs];
+    const prlimit = prlimitPath();
+    const [cmd, args] = prlimit ? [prlimit, [...PRLIMIT_ARGS, "--", bin, ...lyArgs]] : [bin, lyArgs];
 
     const { code, signal, stderr, timedOut } = await run(cmd, args, dir);
     const clean = (s: string) => s.split(dir + path.sep).join("").split(dir).join("");

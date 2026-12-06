@@ -3,7 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseTuning } from "@songbook/format";
-import { afterAll, beforeAll, describe, expect, test } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
 import { checkSource, renderBlock, renderChordDiagram } from "../src/lilypond";
 
 const bin = process.env.LILYPOND_BIN ?? "lilypond";
@@ -86,27 +86,103 @@ describe("validator bypasses never reach LilyPond", () => {
   });
 });
 
-describe("\\repeat limits", () => {
+// Constructs that multiply music length (LilyPond memory grows with it) are bounded by
+// counting. Rejections go through renderBlock with the marker binary: nothing may spawn.
+describe("amplification limits", () => {
+  const fake = useFakeLilypond((dir) => `touch ${dir}/ran`);
+  const ran = () => path.join(fake.dir(), "ran");
+  beforeEach(() => fs.rmSync(ran(), { force: true })); // one spawn must not fail later tests
+
   test.each([
+    // \alternative nesting that bypassed the old structure tracking (64^4)
+    `\\repeat unfold 64 c'4 \\alternative { { \\repeat unfold 64 d'4 \\alternative { { \\repeat unfold 64 e'4 \\alternative { { \\repeat unfold 64 f'4 } } } } } }`,
+    `\\repeat unfold 8 c'4 \\alternative { { \\repeat unfold 16 d'4 } }`,
+    `\\repeat volta 2 c'4 \\alternative { { \\repeat unfold 33 d'4 } { e'4 } }`,
+    `\\repeat unfold 16 { \\repeat unfold 8 { c'4 } }`,
+    `\\repeat unfold 32 { c'4 } \\repeat unfold 33 { d'4 }`,
+    `\\repeat unfold 2 c'4 \\repeat unfold 2 c'4 \\repeat unfold 2 c'4 \\repeat unfold 2 c'4 \\repeat unfold 2 c'4`,
+    `\\repeat unfold 0 c'4 \\repeat unfold 32 { \\repeat unfold 32 { c'4 } }`,
     `\\repeat unfold 65 { c'4 }`,
     `\\repeat volta 1000 { c'4 }`,
-    `\\repeat unfold 2 { \\repeat unfold 2 { c'4 } }`,
-    `\\repeat unfold 2 { d'4 \\repeat percent 2 { c'4 } }`,
-    `\\repeat tremolo 8 \\repeat unfold 2 c'4`,
-    `\\repeat unfold 4 << { c'4 } >>`,
     `\\repeat unfold { c'4 }`,
-  ])("rejects %s", (src) => {
-    expect(checkSource(src)).not.toBeNull();
+    `c'1*100000`,
+    `R1*100000`,
+    `R1 * 100000`,
+    `R1*65`,
+    `R1*64/65`,
+    `R1*2/0`,
+    `R1*64*64`,
+    `R1*64 *64`,
+    `c'1*`,
+    `\\tuplet 1/64 { c'1 }`,
+    `\\tuplet 2/3 { c'4 d' }`,
+    `\\times 64/1 { c'1 }`,
+    `\\tuplet 3/0 { c'4 }`,
+    `\\tuplet { c'4 }`,
+  ])("rejects %s", async (src) => {
+    const r = await renderBlock("guitar", src, standard);
+    expect(r.ok).toBe(false);
+    expect(fs.existsSync(ran())).toBe(false);
   });
 
   test.each([
     `\\repeat unfold 64 { c'4 }`,
+    `\\repeat unfold 8 { \\repeat unfold 8 { c'4 } }`,
+    `\\repeat volta 2 { c'4 } \\alternative { { d'4 } { e'4 } }`,
     `\\repeat unfold 2 { c'4 } \\repeat percent 2 { d'4 }`,
     `\\repeat volta 2 { \\repeat unfold 4 { c'8 } }`,
     `\\repeat tremolo 8 c'16`,
+    `R1*64`,
+    `c'1*3/2`,
+    `s1*0`,
+    `\\tuplet 3/2 { c'8 d' e' }`,
+    `\\times 2/3 { c'8 d' e' }`,
   ])("allows %s", (src) => {
     expect(checkSource(src)).toBeNull();
   });
+});
+
+describe("LILYPOND_REQUIRE_LIMITS", () => {
+  const fake = useFakeLilypond((dir) => `touch ${dir}/ran`);
+  const ran = () => path.join(fake.dir(), "ran");
+  const withEnv = async (env: Record<string, string>, fn: () => Promise<void>) => {
+    const saved = Object.fromEntries(Object.keys(env).map((k) => [k, process.env[k]]));
+    Object.assign(process.env, env);
+    try {
+      await fn();
+    } finally {
+      for (const [k, v] of Object.entries(saved)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+      fs.rmSync(ran(), { force: true });
+    }
+  };
+
+  test("fails closed without spawning when memory limits are unavailable", async () => {
+    await withEnv({ LILYPOND_REQUIRE_LIMITS: "1", LILYPOND_PRLIMIT: "/nonexistent/prlimit" }, async () => {
+      expect(await renderBlock("guitar", "c'4", standard)).toEqual({ ok: false, error: "memory limits unavailable" });
+      expect(await renderChordDiagram("Am", standard)).toEqual({ ok: false, error: "memory limits unavailable" });
+      expect(fs.existsSync(ran())).toBe(false);
+    });
+  });
+
+  test("unset keeps rendering without limits (dev)", async () => {
+    await withEnv({ LILYPOND_PRLIMIT: "/nonexistent/prlimit" }, async () => {
+      await renderBlock("generic", "c'4", standard);
+      expect(fs.existsSync(ran())).toBe(true);
+    });
+  });
+
+  test.skipIf(process.platform !== "linux" || !fs.existsSync("/usr/bin/prlimit"))(
+    "renders under prlimit when limits are available",
+    async () => {
+      await withEnv({ LILYPOND_REQUIRE_LIMITS: "1" }, async () => {
+        await renderBlock("generic", "c'4", standard);
+        expect(fs.existsSync(ran())).toBe(true);
+      });
+    },
+  );
 });
 
 describe("concurrency limit", () => {
@@ -208,6 +284,13 @@ describe.skipIf(!lilypondAvailable)("lilypond rendering", () => {
     const b = await renderBlock("guitar", src, dropD);
     if (!a.ok || !b.ok) throw new Error("render failed");
     expect(b.tab).not.toEqual(a.tab);
+  });
+
+  test("constructs allowed by the amplification limits compile", async () => {
+    const src = `\\repeat volta 2 { c'4 d' e' f' } \\alternative { { g'1 } { a'1 } } R1*2 c'1*3/2 s1*0 \\tuplet 3/2 { c'8 d' e' } \\times 2/3 { c'8 d' e' } r2 \\repeat unfold 4 { \\repeat unfold 8 { c'16 } }`;
+    expect(checkSource(src)).toBeNull();
+    const r = await renderBlock("guitar", src, standard);
+    expect(r).toMatchObject({ ok: true });
   });
 
   test("chord diagram for Am", async () => {
