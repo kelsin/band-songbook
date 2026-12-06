@@ -13,7 +13,7 @@ const PITCH = /^([A-G])([#b]?)(-?\d)$/;
 export function parseTuning(input: string): Tuning {
   const text = input.trim();
   const key = text.toLowerCase().replace(/\s+/g, "-");
-  if (Object.hasOwn(PRESETS, key)) return { name: key, strings: [...PRESETS[key]] };
+  if (Object.hasOwn(PRESETS, key)) return { name: key, strings: [...PRESETS[key]!] };
   const strings = text.split(/\s+/);
   if (!text || !strings.every((s) => PITCH.test(s))) {
     throw new Error(`Unknown tuning: ${input}`);
@@ -26,7 +26,7 @@ export function sameTuning(a: Tuning, b: Tuning): boolean {
 }
 
 function lilyPitch(p: string): string {
-  const [, letter, acc, oct] = PITCH.exec(p)!;
+  const [, letter = "", acc, oct = "0"] = PITCH.exec(p)!;
   const name = letter.toLowerCase() + (acc === "#" ? "is" : acc === "b" ? "es" : "");
   const n = Number(oct) - 3;
   return name + (n > 0 ? "'".repeat(n) : ",".repeat(-n));
