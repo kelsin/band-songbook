@@ -85,6 +85,20 @@ describe("sanitizeSvg blocks attacks", () => {
     }
   });
 
+  test("backslash (CSS hex escape) attribute values are dropped", () => {
+    const out = sanitizeSvg(wrap('<rect fill="u\\72l(http://t.example/x#g)" stroke="\\75 rl(http://t.example/y#g)" width="1"/>'));
+    expect(out).toContain("<rect");
+    expect(out).toContain('width="1"');
+    expect(out).not.toMatch(/fill=|stroke=|t\.example/);
+  });
+
+  test("absurdly deep nesting yields an empty string and does not throw", () => {
+    const deep = wrap("<g>".repeat(1000) + "</g>".repeat(1000));
+    expect(sanitizeSvg(deep)).toBe("");
+    const ok = wrap("<g>".repeat(30) + "</g>".repeat(30));
+    expect(sanitizeSvg(ok)).toContain("<g>");
+  });
+
   test("markup inside text stays text", () => {
     const out = sanitizeSvg(wrap("<text>&lt;b&gt;x&lt;/b&gt;<title>&lt;img src=x&gt;</title></text>"));
     expect(asHtml(out).map((e) => e.localName)).not.toContain("b");

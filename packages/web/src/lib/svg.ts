@@ -15,12 +15,17 @@ const ATTRIBUTES = new Set([
 const UNSAFE_VALUE = /url\(|javascript:|data:|expression\(/;
 
 function safeValue(value: string): boolean {
-  // Strip whitespace/control characters (tab/newline obfuscation) and CSS escapes.
-  const flat = value.replace(/[\u0000- \\]/g, "").toLowerCase();
+  // A backslash is a CSS escape (u\72l( decodes to url(); LilyPond never emits one.
+  if (value.includes("\\")) return false;
+  // Strip whitespace/control characters (tab/newline obfuscation).
+  const flat = value.replace(/[\u0000-\u0020]/g, "").toLowerCase();
   return !UNSAFE_VALUE.test(flat);
 }
 
-function clean(el: Element): void {
+const MAX_DEPTH = 64;
+
+function clean(el: Element, depth = 0): void {
+  if (depth > MAX_DEPTH) throw new RangeError("SVG nested too deeply");
   for (const child of [...el.childNodes]) {
     if (child.nodeType === 3) continue; // text stays text
     if (child.nodeType === 1) {
@@ -32,7 +37,7 @@ function clean(el: Element): void {
             c.removeAttributeNode(attr);
           }
         }
-        clean(c);
+        clean(c, depth + 1);
         continue;
       }
     }
@@ -52,6 +57,10 @@ export function sanitizeSvg(svg: string): string {
   if (!root || root.namespaceURI !== SVG_NS || root.localName !== "svg" || doc.querySelector("parsererror")) return "";
   const holder = doc.createElementNS(SVG_NS, "g");
   holder.append(root); // lets clean() treat the root like any child
-  clean(holder);
+  try {
+    clean(holder);
+  } catch {
+    return "";
+  }
   return holder.firstElementChild ? new XMLSerializer().serializeToString(holder.firstElementChild) : "";
 }
