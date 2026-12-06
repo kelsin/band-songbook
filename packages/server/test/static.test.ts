@@ -170,6 +170,13 @@ describe("loadEnv", () => {
     });
   });
 
+  test("SONGBOOK_BASE_URL must be the root of a host", () => {
+    expect(() => loadEnv({ ...base, SONGBOOK_BASE_URL: "https://example.com/songs" })).toThrow(
+      "SONGBOOK_BASE_URL must not contain a path",
+    );
+    expect(loadEnv({ ...base, SONGBOOK_BASE_URL: "https://songs.example.com/" }).baseUrl).toBe("https://songs.example.com/");
+  });
+
   test("names every missing required variable", () => {
     expect(() => loadEnv({ SONGBOOK_BASE_URL: "https://x" })).toThrow(
       "missing required environment variables: SONGBOOK_OIDC_ISSUER, SONGBOOK_OIDC_CLIENT_ID, SONGBOOK_OIDC_CLIENT_SECRET",

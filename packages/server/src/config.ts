@@ -29,7 +29,10 @@ export function loadEnv(env: NodeJS.ProcessEnv = process.env): ServerEnv {
     clientSecret: req("SONGBOOK_OIDC_CLIENT_SECRET"),
   };
   if (missing.length) throw new Error(`missing required environment variables: ${missing.join(", ")}`);
-  if (!/^https?:$/.test(new URL(baseUrl).protocol)) throw new Error("SONGBOOK_BASE_URL must be an http(s) URL");
+  const url = new URL(baseUrl);
+  if (!/^https?:$/.test(url.protocol)) throw new Error("SONGBOOK_BASE_URL must be an http(s) URL");
+  // The PWA (service worker, absolute /api and /auth paths) only works at the root of a host.
+  if (url.pathname !== "/") throw new Error("SONGBOOK_BASE_URL must not contain a path (serve the app at the root of a host)");
   return {
     baseUrl,
     dataDir: env.SONGBOOK_DATA_DIR?.trim() || "/data",

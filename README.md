@@ -18,6 +18,8 @@ The image's `HEALTHCHECK` uses `--start-interval`, which needs Docker Engine 25 
 
 Put a TLS-terminating reverse proxy in front of it and set `SONGBOOK_BASE_URL` to the public https URL. Session cookies are marked `Secure` when that URL is https.
 
+Serve the app at the root of a host (e.g. `https://songs.example.com`), not under a sub-path such as `https://example.com/songs`: the PWA and its service worker use absolute paths. The server refuses to start if `SONGBOOK_BASE_URL` contains a path.
+
 On startup the server reindexes the song files in `/data/songs` and renders, in the background, every song that has no stored render.
 
 ### Environment variables
