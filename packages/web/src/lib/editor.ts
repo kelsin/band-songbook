@@ -1,7 +1,7 @@
 import { type ParseError, parseSong, type Song } from "@songbook/format";
 import type { RenderResult, SongRecord, SongRenders } from "./db";
 import type { ReaderSection } from "./reader";
-import { failureText } from "./syncState";
+import { failureText, staleText } from "./syncState";
 
 export type SaveResult =
   | { ok: true; version: number; id: string }
@@ -124,9 +124,9 @@ export function initialEditor(id: string | null, text: string, version: number):
 export function editorReducer(s: EditorState, a: EditorAction): EditorState {
   switch (a.type) {
     case "input":
-      return { ...s, text: a.text, dirty: a.text !== s.savedText };
+      return { ...s, text: a.text, dirty: a.text !== s.savedText, serverErrors: [] };
     case "saving":
-      return { ...s, status: "saving", message: "" };
+      return { ...s, status: "saving", message: "", serverErrors: [] };
     case "reloaded":
       return { ...initialEditor(s.id, a.text, a.version) };
     case "failed":
@@ -216,4 +216,154 @@ export function buildPreview(source: string, known: KnownRenders): Preview {
       }),
     })),
   };
+}
+
+// ---- navigation guard ----
+
+/** "leave" (tab close/reload) can't show our dialog: cancelling makes the browser ask. */
+export function leaveDecision(dirty: boolean, navType: string, confirm: (msg: string) => boolean): "allow" | "cancel" {
+  if (!dirty) return "allow";
+  if (navType === "leave") return "cancel";
+  return confirm("You have unsaved changes. Leave anyway?") ? "allow" : "cancel";
+}
+
+// ---- orchestration ----
+
+export type EditorDeps = {
+  save: (id: string | null, source: string, baseVersion: number) => Promise<SaveResult>;
+  fetch: (id: string) => ReturnType<typeof fetchSong>;
+  sync: (mode: "now" | "ifStale") => Promise<{ ok: boolean }>;
+  readCached: (id: string) => Promise<SongRecord | undefined>;
+  sleep: (ms: number) => Promise<void>;
+  confirm: (msg: string) => boolean;
+  /** called after a create succeeds (e.g. to switch the URL to the edit route) */
+  onCreated?: (id: string) => Promise<void>;
+};
+
+export const POLL_ATTEMPTS = 15;
+export const POLL_MS = 2000;
+export const slowRenderText = "Rendering is taking longer than expected; sync later to see it.";
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** Save / overwrite / reload / render polling, with all I/O injected. */
+export class EditorController {
+  state: EditorState;
+  known: KnownRenders;
+  private lastRenders: SongRenders | null;
+  private poll = 0;
+  private destroyed = false;
+
+  constructor(
+    init: { id: string | null; source: string; version: number; renders: SongRenders | null },
+    private deps: EditorDeps,
+    private onChange: () => void,
+  ) {
+    this.state = initialEditor(init.id, init.source, init.version);
+    this.known = knownFromRecord(init);
+    this.lastRenders = init.renders;
+  }
+
+  dispatch(a: EditorAction): void {
+    this.state = editorReducer(this.state, a);
+    this.onChange();
+  }
+
+  private note(message: string): void {
+    this.state = { ...this.state, message };
+    this.onChange();
+  }
+
+  input(text: string): void {
+    this.dispatch({ type: "input", text });
+  }
+
+  destroy(): void {
+    this.destroyed = true;
+    this.poll++;
+  }
+
+  async save(baseVersion = this.state.baseVersion): Promise<void> {
+    const text = this.state.text;
+    const wasNew = this.state.id === null;
+    this.poll++; // any running poll loop is superseded
+    this.dispatch({ type: "saving" });
+    let result: SaveResult;
+    try {
+      result = await this.deps.save(this.state.id, text, baseVersion);
+    } catch (e) {
+      return this.dispatch({ type: "failed", message: errText(e) });
+    }
+    this.dispatch({ type: "result", result });
+    if (!result.ok) return;
+    if (wasNew && this.deps.onCreated) {
+      try {
+        await this.deps.onCreated(result.id);
+      } catch {
+        // the URL just stays /songs/new; the editor already knows the id
+      }
+    }
+    await this.refreshRenders(result.id, text);
+  }
+
+  async overwrite(): Promise<void> {
+    const id = this.state.id;
+    if (id === null) return;
+    let v = this.state.conflictVersion;
+    if (v === undefined) {
+      try {
+        const r = await this.deps.fetch(id);
+        if (!r.ok) return this.dispatch({ type: "result", result: r });
+        v = r.record.version;
+      } catch (e) {
+        return this.dispatch({ type: "failed", message: errText(e) });
+      }
+    }
+    await this.save(v);
+  }
+
+  async reloadTheirs(): Promise<void> {
+    const id = this.state.id;
+    if (id === null || !this.deps.confirm("Replace your text with the version on the server? Your edits will be lost."))
+      return;
+    try {
+      const r = await this.deps.fetch(id);
+      if (!r.ok) return this.dispatch({ type: "result", result: r });
+      this.poll++;
+      this.known = knownFromRecord(r.record);
+      this.lastRenders = r.record.renders;
+      this.dispatch({ type: "reloaded", text: r.record.source, version: r.record.version });
+    } catch (e) {
+      this.dispatch({ type: "failed", message: errText(e) });
+    }
+  }
+
+  private hasPending(text: string): boolean {
+    const p = buildPreview(text, this.known);
+    return p.ok && p.sections.some((s) => s.blocks.some((b) => b.block.type === "ly" && !b.render));
+  }
+
+  /** Pull the save into the cache, then poll until its ly blocks have rendered. */
+  private async refreshRenders(id: string, saved: string): Promise<void> {
+    const token = this.poll;
+    const live = () => !this.destroyed && token === this.poll;
+    if (!(await this.deps.sync("now")).ok) return live() ? this.note(staleText) : undefined;
+    for (let attempt = 0; ; attempt++) {
+      if (!live()) return;
+      const rec = await this.deps.readCached(id);
+      if (!live()) return;
+      if (rec && rec.source === saved) {
+        this.known = adoptRenders(this.known, saved, this.lastRenders, rec.renders);
+        this.lastRenders = rec.renders;
+        this.onChange();
+      }
+      if (!this.hasPending(saved)) return;
+      if (attempt >= POLL_ATTEMPTS) return this.note(slowRenderText);
+      await this.deps.sleep(POLL_MS);
+      if (!live()) return;
+      const r = await this.deps.sync("ifStale");
+      if (!live()) return;
+      if (!r.ok) return this.note(staleText);
+    }
+  }
 }

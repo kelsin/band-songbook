@@ -2,19 +2,9 @@
   import { beforeNavigate, replaceState } from "$app/navigation";
   import { onMount } from "svelte";
   import { openLibrary, type SongRenders } from "../db";
-  import {
-    adoptRenders,
-    buildPreview,
-    type EditorAction,
-    editorReducer,
-    fetchSong,
-    initialEditor,
-    knownFromRecord,
-    type SaveResult,
-    saveSong,
-  } from "../editor";
+  import { buildPreview, EditorController, fetchSong, leaveDecision, saveSong } from "../editor";
   import type { ReaderSection } from "../reader";
-  import { runSync, staleText } from "../syncState";
+  import { runSync } from "../syncState";
   import Section from "./Section.svelte";
 
   let {
@@ -24,20 +14,39 @@
     renders,
   }: { id: string | null; source: string; version: number; renders: SongRenders | null } = $props();
 
-  // Props seed the editor once; afterwards the editor owns its state.
+  async function readCached(songId: string) {
+    const db = await openLibrary();
+    try {
+      return await db.get("songs", songId);
+    } finally {
+      db.close();
+    }
+  }
+
+  // Props seed the editor once; afterwards the controller owns its state.
   // svelte-ignore state_referenced_locally
-  let ed = $state(initialEditor(id, source, version));
-  // svelte-ignore state_referenced_locally
-  let known = $state(knownFromRecord({ source, renders }));
-  // svelte-ignore state_referenced_locally
-  let lastRenders: SongRenders | null = renders;
+  const ctl = new EditorController(
+    { id, source, version, renders },
+    {
+      save: (songId, text, base) => saveSong(songId, text, base),
+      fetch: (songId) => fetchSong(songId),
+      sync: runSync,
+      readCached,
+      sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+      confirm: (msg) => confirm(msg),
+      onCreated: (newId) => replaceState(`/songs/${encodeURIComponent(newId)}/edit`, {}),
+    },
+    () => {
+      ed = ctl.state;
+      known = ctl.known;
+    },
+  );
+  let ed = $state(ctl.state);
+  let known = $state(ctl.known);
   // svelte-ignore state_referenced_locally
   let parsedText = $state(source);
   let online = $state(true);
-  let destroyed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
-
-  const dispatch = (a: EditorAction) => (ed = editorReducer(ed, a));
 
   const preview = $derived(buildPreview(parsedText, known));
   let lastGood: ReaderSection[] = [];
@@ -51,13 +60,13 @@
   onMount(() => {
     const update = () => {
       online = navigator.onLine;
-      if (online) dispatch({ type: "online" });
+      if (online) ctl.dispatch({ type: "online" });
     };
     update();
     addEventListener("online", update);
     addEventListener("offline", update);
     return () => {
-      destroyed = true;
+      ctl.destroy();
       clearTimeout(timer);
       removeEventListener("online", update);
       removeEventListener("offline", update);
@@ -65,94 +74,21 @@
   });
 
   beforeNavigate((nav) => {
-    if (!ed.dirty) return;
-    if (nav.type === "leave") nav.cancel(); // the browser asks
-    else if (!confirm("You have unsaved changes. Leave anyway?")) nav.cancel();
+    if (leaveDecision(ed.dirty, nav.type, (msg) => confirm(msg)) === "cancel") nav.cancel();
   });
 
   function onInput(e: Event) {
-    dispatch({ type: "input", text: (e.currentTarget as HTMLTextAreaElement).value });
+    ctl.input((e.currentTarget as HTMLTextAreaElement).value);
     clearTimeout(timer);
-    timer = setTimeout(() => (parsedText = ed.text), 150);
+    timer = setTimeout(() => (parsedText = ctl.state.text), 150);
   }
 
-  const hasPending = (text: string) => {
-    const p = buildPreview(text, known);
-    return p.ok && p.sections.some((s) => s.blocks.some((b) => b.block.type === "ly" && !b.render));
-  };
-
-  async function readCached(songId: string) {
-    const db = await openLibrary();
-    try {
-      return await db.get("songs", songId);
-    } finally {
-      db.close();
-    }
-  }
-
-  /** Pull the save into the cache, then keep polling until its blocks have rendered. */
-  async function refreshRenders(songId: string, saved: string) {
-    if (!(await runSync("now")).ok) {
-      ed.message = staleText;
-      return;
-    }
-    for (let attempt = 0; ; attempt++) {
-      const rec = await readCached(songId);
-      if (rec && rec.source === saved) {
-        known = adoptRenders(known, saved, lastRenders, rec.renders);
-        lastRenders = rec.renders;
-      }
-      if (destroyed || attempt >= 15 || !hasPending(saved)) return;
-      await new Promise((r) => setTimeout(r, 2000));
-      if ((await runSync("ifStale")).ok === false) return;
-    }
-  }
-
-  async function save(baseVersion = ed.baseVersion) {
-    const text = ed.text;
-    const wasNew = ed.id === null;
-    dispatch({ type: "saving" });
-    let result: SaveResult;
-    try {
-      result = await saveSong(ed.id, text, baseVersion);
-    } catch (e) {
-      dispatch({ type: "failed", message: (e as Error).message });
-      return;
-    }
-    dispatch({ type: "result", result });
-    if (!result.ok) return;
-    parsedText = text;
-    if (wasNew) await replaceState(`/songs/${encodeURIComponent(result.id)}/edit`, {});
-    await refreshRenders(result.id, text);
-  }
-
+  const save = () => ctl.save();
+  const overwrite = () => ctl.overwrite();
   async function reloadTheirs() {
-    if (ed.id === null || !confirm("Replace your text with the version on the server? Your edits will be lost.")) return;
-    try {
-      const r = await fetchSong(ed.id);
-      if (!r.ok) return dispatch({ type: "result", result: r });
-      dispatch({ type: "reloaded", text: r.record.source, version: r.record.version });
-      known = knownFromRecord(r.record);
-      lastRenders = r.record.renders;
-      parsedText = r.record.source;
-    } catch (e) {
-      dispatch({ type: "failed", message: (e as Error).message });
-    }
-  }
-
-  async function overwrite() {
-    if (ed.id === null) return;
-    let v = ed.conflictVersion;
-    if (v === undefined) {
-      try {
-        const r = await fetchSong(ed.id);
-        if (!r.ok) return dispatch({ type: "result", result: r });
-        v = r.record.version;
-      } catch (e) {
-        return dispatch({ type: "failed", message: (e as Error).message });
-      }
-    }
-    await save(v);
+    await ctl.reloadTheirs();
+    clearTimeout(timer);
+    parsedText = ctl.state.text;
   }
 </script>
 
@@ -169,7 +105,7 @@
   {#if !editable}
     <p role="alert">
       Editing needs a connection. Your text is kept here.
-      {#if online}<button type="button" onclick={() => dispatch({ type: "online" })}>Try again</button>{/if}
+      {#if online}<button type="button" onclick={() => ctl.dispatch({ type: "online" })}>Try again</button>{/if}
     </p>
   {/if}
 

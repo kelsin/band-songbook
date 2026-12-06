@@ -1,15 +1,19 @@
 import { describe, expect, test, vi } from "vitest";
-import type { RenderResult, SongRenders } from "../src/lib/db";
+import type { RenderResult, SongRecord, SongRenders } from "../src/lib/db";
 import {
   adoptRenders,
   buildPreview,
+  type EditorDeps,
+  EditorController,
   type EditorState,
   editorReducer,
   fetchSong,
   initialEditor,
   knownFromRecord,
+  leaveDecision,
   saveSong,
 } from "../src/lib/editor";
+import { staleText } from "../src/lib/syncState";
 
 const json = (status: number, body: unknown) =>
   new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
@@ -130,6 +134,7 @@ describe("editorReducer", () => {
     expect(s).toMatchObject({ text: "bad", status: "idle", serverErrors: [{ line: 1, message: "m" }] });
     s = editorReducer(s, { type: "result", result: { ok: false, reason: "offline" } });
     expect(s).toMatchObject({ text: "bad", status: "offline" });
+    expect(editorReducer(s, { type: "saving" }).serverErrors).toEqual([]);
     s = editorReducer(s, { type: "online" });
     expect(s.status).toBe("idle");
   });
@@ -183,5 +188,181 @@ describe("preview renders", () => {
     known = adoptRenders(known, song("d4"), prev, next);
     const p = buildPreview(song("d4"), known);
     expect(p.ok && p.sections[1]!.blocks[0]!.render).toEqual({ ok: false, error: "bad note" });
+  });
+});
+
+describe("editorReducer clears server errors", () => {
+  test("further typing clears them", () => {
+    let s = initialEditor("a", "x", 1);
+    s = editorReducer(s, { type: "result", result: { ok: false, reason: "invalid", errors: [{ line: 1, message: "m" }] } });
+    expect(editorReducer(s, { type: "input", text: "y" }).serverErrors).toEqual([]);
+  });
+});
+
+describe("leaveDecision", () => {
+  test("clean editors leave freely", () => {
+    const confirm = vi.fn(() => false);
+    expect(leaveDecision(false, "link", confirm)).toBe("allow");
+    expect(confirm).not.toHaveBeenCalled();
+  });
+  test("dirty: closing the tab cancels (browser prompts); in-app asks", () => {
+    expect(leaveDecision(true, "leave", () => true)).toBe("cancel");
+    expect(leaveDecision(true, "link", () => true)).toBe("allow");
+    expect(leaveDecision(true, "goto", () => false)).toBe("cancel");
+  });
+});
+
+const SRC = song("c4");
+const record = (over: Partial<SongRecord> = {}): SongRecord => ({
+  id: "s1",
+  version: 3,
+  source: SRC,
+  renders: renders({ "1:0": ok("old") }),
+  ...over,
+});
+
+function harness(over: Partial<EditorDeps> = {}, init = record()) {
+  const cache: { rec: SongRecord | undefined } = { rec: init };
+  const deps: EditorDeps = {
+    save: vi.fn(async () => ({ ok: true as const, version: 4, id: "s1" })),
+    fetch: vi.fn(async () => ({ ok: true as const, record: record({ version: 9, source: "theirs" }) })),
+    sync: vi.fn(async () => ({ ok: true })),
+    readCached: vi.fn(async () => cache.rec),
+    sleep: vi.fn(async () => {}),
+    confirm: vi.fn(() => true),
+    ...over,
+  };
+  const ctl = new EditorController(
+    { id: init.id, source: init.source, version: init.version, renders: init.renders },
+    deps,
+    () => {},
+  );
+  return { ctl, deps, cache };
+}
+
+describe("EditorController", () => {
+  test("conflict keeps the typed text; overwrite re-saves with the server's version", async () => {
+    const save = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, reason: "conflict", currentVersion: 7 })
+      .mockResolvedValueOnce({ ok: true, version: 8, id: "s1" });
+    const { ctl } = harness({ save });
+    ctl.input("mine");
+    await ctl.save();
+    expect(ctl.state).toMatchObject({ text: "mine", status: "conflict", conflictVersion: 7 });
+    expect(save).toHaveBeenLastCalledWith("s1", "mine", 3);
+    await ctl.overwrite();
+    expect(save).toHaveBeenLastCalledWith("s1", "mine", 7);
+    expect(ctl.state).toMatchObject({ text: "mine", baseVersion: 8, dirty: false, status: "idle" });
+  });
+
+  test("overwrite fetches the server version when the 409 had none", async () => {
+    const save = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false, reason: "conflict" })
+      .mockResolvedValueOnce({ ok: true, version: 10, id: "s1" });
+    const { ctl, deps } = harness({ save });
+    ctl.input("mine");
+    await ctl.save();
+    await ctl.overwrite();
+    expect(deps.fetch).toHaveBeenCalledWith("s1");
+    expect(save).toHaveBeenLastCalledWith("s1", "mine", 9);
+  });
+
+  test("a repeat conflict on overwrite stops in the conflict state (no auto-loop)", async () => {
+    const save = vi.fn(async () => ({ ok: false as const, reason: "conflict" as const, currentVersion: 11 }));
+    const { ctl } = harness({ save });
+    ctl.input("mine");
+    await ctl.save();
+    await ctl.overwrite();
+    expect(save).toHaveBeenCalledTimes(2);
+    expect(ctl.state).toMatchObject({ text: "mine", status: "conflict", conflictVersion: 11 });
+  });
+
+  test("reload theirs: declined keeps text; accepted replaces text and version", async () => {
+    const confirm = vi.fn().mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const { ctl, deps } = harness({ confirm, save: vi.fn(async () => ({ ok: false as const, reason: "conflict" as const, currentVersion: 9 })) });
+    ctl.input("mine");
+    await ctl.save();
+    await ctl.reloadTheirs();
+    expect(deps.fetch).not.toHaveBeenCalled();
+    expect(ctl.state.text).toBe("mine");
+    await ctl.reloadTheirs();
+    expect(ctl.state).toMatchObject({ text: "theirs", baseVersion: 9, dirty: false, status: "idle" });
+  });
+
+  test("polling stops after 15 attempts with an explanation", async () => {
+    const { ctl, deps, cache } = harness();
+    ctl.input(song("d4"));
+    cache.rec = record({ source: song("d4"), version: 4 }); // renders never refresh
+    await ctl.save();
+    expect(deps.sync).toHaveBeenNthCalledWith(1, "now");
+    expect(deps.sleep).toHaveBeenCalledTimes(15);
+    expect(ctl.state.message).toMatch(/taking longer/);
+  });
+
+  test("polling stops once renders arrive", async () => {
+    const { ctl, deps, cache } = harness();
+    ctl.input(song("d4"));
+    cache.rec = record({ source: song("d4"), version: 4 });
+    (deps.sleep as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      cache.rec = record({ source: song("d4"), version: 4, renders: renders({ "1:0": ok("new") }) });
+    });
+    await ctl.save();
+    expect(deps.sleep).toHaveBeenCalledTimes(1);
+    const p = buildPreview(song("d4"), ctl.known);
+    expect(p.ok && p.sections[1]!.blocks[0]!.render).toEqual(ok("new"));
+    expect(ctl.state.message).toBe("Saved.");
+  });
+
+  test("a poll sync failure stops polling and shows the stale notice", async () => {
+    const sync = vi.fn().mockResolvedValueOnce({ ok: true }).mockResolvedValueOnce({ ok: false });
+    const { ctl, deps, cache } = harness({ sync });
+    ctl.input(song("d4"));
+    cache.rec = record({ source: song("d4"), version: 4 });
+    await ctl.save();
+    expect(sync).toHaveBeenCalledTimes(2);
+    expect(deps.sleep).toHaveBeenCalledTimes(1);
+    expect(ctl.state.message).toBe(staleText);
+  });
+
+  test("destroy during the sleep stops polling", async () => {
+    const { ctl, deps, cache } = harness();
+    ctl.input(song("d4"));
+    cache.rec = record({ source: song("d4"), version: 4 });
+    (deps.sleep as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => ctl.destroy());
+    await ctl.save();
+    expect(deps.sleep).toHaveBeenCalledTimes(1);
+    expect(deps.sync).toHaveBeenCalledTimes(1);
+  });
+
+  test("saving again replaces the previous poll loop", async () => {
+    let release!: () => void;
+    const sleep = vi.fn().mockImplementationOnce(() => new Promise<void>((r) => (release = r)));
+    const { ctl, deps, cache } = harness({ sleep });
+    ctl.input(song("d4"));
+    cache.rec = record({ source: song("d4"), version: 4 });
+    const first = ctl.save();
+    await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(1));
+    ctl.input(song("e4"));
+    cache.rec = record({ source: song("e4"), version: 5, renders: renders({ "1:0": ok("e") }) });
+    await ctl.save();
+    const syncs = (deps.sync as ReturnType<typeof vi.fn>).mock.calls.length;
+    release();
+    await first;
+    expect((deps.sync as ReturnType<typeof vi.fn>).mock.calls.length).toBe(syncs);
+  });
+
+  test("a create reports the new id; a failing onCreated still refreshes renders", async () => {
+    const onCreated = vi.fn(async () => {
+      throw new Error("nav failed");
+    });
+    const { ctl, deps } = harness({ onCreated, save: vi.fn(async () => ({ ok: true as const, version: 1, id: "new" })) }, record({ id: "", version: 0 }));
+    ctl.state = initialEditor(null, SRC, 0);
+    ctl.input(SRC + "\n");
+    await ctl.save();
+    expect(onCreated).toHaveBeenCalledWith("new");
+    expect(deps.readCached).toHaveBeenCalledWith("new");
+    expect(ctl.state.id).toBe("new");
   });
 });
