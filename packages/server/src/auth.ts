@@ -12,6 +12,7 @@
 import { createHash, randomBytes } from "node:crypto";
 import fastifyCookie from "@fastify/cookie";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
+import { AttemptLimiter } from "./attemptLimiter";
 import { type OidcIdentity, type User, type UserStore, UserStoreError, type UserStoreErrorCode } from "./users";
 
 export interface OidcProvider {
@@ -127,6 +128,9 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     throw new Error("SONGBOOK_SESSION_SECRET must be set to at least 32 characters");
   }
   const setupToken = cfg.setupToken ?? process.env.SONGBOOK_SETUP_TOKEN ?? "";
+  if (setupToken && setupToken.length < 32) {
+    throw new Error("SONGBOOK_SETUP_TOKEN must be at least 32 characters (or unset to disable setup)");
+  }
   const now = cfg.now ?? Date.now;
   const base = cfg.baseUrl.replace(/\/+$/, "");
   const redirectUri = `${base}/auth/callback`;
@@ -147,6 +151,33 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   const fail = (reply: FastifyReply, err: unknown) => {
     if (err instanceof UserStoreError) return reply.code(STATUS[err.code]).send({ error: err.message });
     throw err;
+  };
+
+  // At most 5 failed setup/invite attempts per OIDC identity per 15 minutes.
+  const limiter = new AttemptLimiter(5, 15 * 60 * 1000, now);
+  const limited = <T>(
+    kind: string,
+    identity: OidcIdentity,
+    countsAsFailure: UserStoreErrorCode,
+    reply: FastifyReply,
+    attempt: () => T,
+  ) => {
+    const key = JSON.stringify([kind, identity.issuer, identity.subject]);
+    const waitMs = limiter.retryAfterMs(key);
+    if (waitMs > 0) {
+      return reply
+        .code(429)
+        .header("retry-after", String(Math.ceil(waitMs / 1000)))
+        .send({ error: "too many attempts" });
+    }
+    try {
+      const result = attempt();
+      limiter.reset(key);
+      return result;
+    } catch (err) {
+      if (err instanceof UserStoreError && err.code === countsAsFailure) limiter.fail(key);
+      return fail(reply, err);
+    }
   };
 
   const pendingOnly = (request: FastifyRequest, reply: FastifyReply): OidcIdentity | null => {
@@ -226,26 +257,22 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     async (request, reply) => {
       const pending = pendingOnly(request, reply);
       if (!pending) return reply;
-      try {
+      return limited("setup", pending, "invalid_token", reply, () => {
         const user = users.claimAdmin(request.body.token, setupToken, pending);
         startSession(reply, { uid: user.id });
         return { user };
-      } catch (err) {
-        return fail(reply, err);
-      }
+      });
     },
   );
 
   app.post<{ Params: { code: string } }>("/api/invites/:code/accept", async (request, reply) => {
     const pending = pendingOnly(request, reply);
     if (!pending) return reply;
-    try {
+    return limited("invite", pending, "invalid_invite", reply, () => {
       const user = users.acceptInvite(request.params.code, pending);
       startSession(reply, { uid: user.id });
       return { user };
-    } catch (err) {
-      return fail(reply, err);
-    }
+    });
   });
 
   app.get("/api/users", { preHandler: requireAdmin }, async () => ({ users: users.list() }));

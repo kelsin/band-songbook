@@ -11,7 +11,7 @@ import {
 import { openDb } from "../src/db";
 import { type OidcIdentity, UserStore, UserStoreError } from "../src/users";
 
-const SETUP = "correct-horse-battery-staple";
+const SETUP = "correct-horse-battery-staple-0123456789";
 const SECRET = "test-session-secret-0123456789abcdef";
 const DAY = 24 * 60 * 60 * 1000;
 
@@ -394,6 +394,60 @@ describe("auth routes", () => {
     expect(() => registerAuthRoutes(Fastify(), users, { ...baseCfg(), sessionSecret: "short" })).toThrow(
       /SESSION_SECRET/,
     );
+  });
+
+  test("registerAuthRoutes refuses a short setup token; empty means setup disabled", async () => {
+    expect(() => registerAuthRoutes(Fastify(), users, { ...baseCfg(), setupToken: "x".repeat(31) })).toThrow(
+      /SETUP_TOKEN/,
+    );
+    expect(() => registerAuthRoutes(Fastify(), users, { ...baseCfg(), setupToken: "x".repeat(32) })).not.toThrow();
+    await app.close();
+    build({ setupToken: "" });
+    const pending = await login(alice);
+    const res = await app.inject({ method: "POST", url: "/api/setup", payload: { token: "" }, ...as(pending) });
+    expect(res.statusCode).toBe(403);
+  });
+
+  const setup = (cookie: string, token: string) =>
+    app.inject({ method: "POST", url: "/api/setup", payload: { token }, ...as(cookie) });
+
+  test("6th setup attempt after 5 failures returns 429 even with the right token", async () => {
+    const pending = await login(alice);
+    for (let i = 0; i < 5; i++) expect((await setup(pending, `wrong-${i}`)).statusCode).toBe(403);
+    const blocked = await setup(pending, SETUP);
+    expect(blocked.statusCode).toBe(429);
+    expect(Number(blocked.headers["retry-after"])).toBeGreaterThan(0);
+    expect(users.list()).toHaveLength(0);
+    // A fresh login as the same identity is still limited.
+    expect((await setup(await login(alice), SETUP)).statusCode).toBe(429);
+  });
+
+  test("setup limiter resets after the 15 minute window", async () => {
+    const pending = await login(alice);
+    for (let i = 0; i < 5; i++) await setup(pending, `wrong-${i}`);
+    expect((await setup(pending, SETUP)).statusCode).toBe(429);
+    now += 15 * 60 * 1000;
+    expect((await setup(pending, SETUP)).statusCode).toBe(200);
+  });
+
+  test("a successful claim is not blocked by failures below the limit", async () => {
+    const pending = await login(alice);
+    for (let i = 0; i < 4; i++) expect((await setup(pending, `wrong-${i}`)).statusCode).toBe(403);
+    expect((await setup(pending, SETUP)).statusCode).toBe(200);
+  });
+
+  test("invite accept is limited to 5 failures per identity", async () => {
+    const admin = await setupAdmin();
+    const code = await invite(admin);
+    const pending = await login(bob);
+    const accept = (c: string) =>
+      app.inject({ method: "POST", url: `/api/invites/${c}/accept`, ...as(pending) });
+    for (let i = 0; i < 5; i++) expect((await accept(`bogus-${i}`)).statusCode).toBe(404);
+    const blocked = await accept(code);
+    expect(blocked.statusCode).toBe(429);
+    expect(blocked.headers["retry-after"]).toBeDefined();
+    now += 15 * 60 * 1000;
+    expect((await accept(code)).statusCode).toBe(200);
   });
 
   test("logout clears the session cookie", async () => {
