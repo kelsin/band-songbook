@@ -53,6 +53,7 @@ export class SongStore {
   constructor(
     private dir: string,
     private db: Db,
+    private onSaved?: (id: string, song: Song) => void,
   ) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -78,6 +79,14 @@ export class SongStore {
     return row?.version;
   }
 
+  private notifySaved(id: string, song: Song) {
+    try {
+      this.onSaved?.(id, song);
+    } catch {
+      // a failing hook must never affect the save
+    }
+  }
+
   create(source: string, author: string): { id: string; version: number } {
     const song = parseOrThrow(source);
     const id = crypto.randomUUID();
@@ -88,12 +97,13 @@ export class SongStore {
         .run(id, author, new Date().toISOString(), source);
       this.upsertIndex(id, 1, song);
     })();
+    this.notifySaved(id, song);
     return { id, version: 1 };
   }
 
   save(id: string, source: string, baseVersion: number, author: string): { version: number } {
     const song = parseOrThrow(source);
-    return this.db.transaction(() => {
+    const result = this.db.transaction(() => {
       const current = this.currentVersion(id);
       if (current === undefined) throw new Error(`Song not found: ${id}`);
       if (current !== baseVersion) throw new VersionConflictError(id, current);
@@ -105,6 +115,8 @@ export class SongStore {
       writeAtomic(this.file(id), source);
       return { version };
     })();
+    this.notifySaved(id, song);
+    return result;
   }
 
   get(id: string): { id: string; version: number; source: string } {
