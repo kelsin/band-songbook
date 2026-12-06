@@ -7,9 +7,11 @@
   },
   "scripts": {
     "test": "vitest run",
-    "typecheck": "pnpm -r exec tsc --noEmit"
+    "typecheck": "pnpm -r exec tsc --noEmit",
+    "e2e": "bash e2e/run.sh"
   },
   "devDependencies": {
+    "@playwright/test": "^1.65.2",
     "@types/node": "^22",
     "typescript": "^7.0.2",
     "vitest": "^5.1.2"

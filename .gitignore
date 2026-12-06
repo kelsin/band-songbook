@@ -3,3 +3,6 @@ dist
 .superpowers/
 data/
 .svelte-kit
+e2e/.work
+test-results
+playwright-report
