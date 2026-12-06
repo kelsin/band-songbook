@@ -1,0 +1,415 @@
+import Fastify, { type FastifyInstance } from "fastify";
+import { afterEach, beforeEach, describe, expect, test } from "vitest";
+import {
+  type AuthConfig,
+  type OidcProvider,
+  registerAuthRoutes,
+  requireAdmin,
+  requireUser,
+  SESSION_COOKIE,
+} from "../src/auth";
+import { openDb } from "../src/db";
+import { type OidcIdentity, UserStore, UserStoreError } from "../src/users";
+
+const SETUP = "correct-horse-battery-staple";
+const SECRET = "test-session-secret-0123456789abcdef";
+const DAY = 24 * 60 * 60 * 1000;
+
+const alice: OidcIdentity = { issuer: "https://idp.test", subject: "alice", name: "Alice" };
+const bob: OidcIdentity = { issuer: "https://idp.test", subject: "bob", name: "Bob" };
+const carol: OidcIdentity = { issuer: "https://idp.test", subject: "carol", name: "Carol" };
+
+let now: number;
+const clock = () => now;
+
+describe("UserStore", () => {
+  let users: UserStore;
+  beforeEach(() => {
+    now = Date.UTC(2026, 0, 1);
+    users = new UserStore(openDb(":memory:"), clock);
+  });
+
+  test("claimAdmin with a wrong token throws", () => {
+    expect(() => users.claimAdmin("wrong", SETUP, alice)).toThrow(UserStoreError);
+    expect(users.byIdentity(alice.issuer, alice.subject)).toBeUndefined();
+  });
+
+  test("claimAdmin is disabled when no setup token is configured", () => {
+    expect(() => users.claimAdmin("", "", alice)).toThrow(UserStoreError);
+  });
+
+  test("claimAdmin with the right token makes an admin; a second claim throws", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    expect(admin).toMatchObject({ name: "Alice", isAdmin: true, roles: [] });
+    expect(users.byIdentity(alice.issuer, alice.subject)).toEqual(admin);
+    expect(() => users.claimAdmin(SETUP, SETUP, bob)).toThrow(/already/);
+    expect(() => users.claimAdmin(SETUP, SETUP, alice)).toThrow(/already/);
+    expect(users.list()).toHaveLength(1);
+  });
+
+  test("identity key is (issuer, subject)", () => {
+    users.claimAdmin(SETUP, SETUP, alice);
+    expect(users.byIdentity("https://other.test", "alice")).toBeUndefined();
+  });
+
+  test("an invite code works once", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    const code = users.createInvite(admin);
+    const member = users.acceptInvite(code, bob);
+    expect(member).toMatchObject({ name: "Bob", isAdmin: false, roles: [] });
+    expect(() => users.acceptInvite(code, carol)).toThrow(UserStoreError);
+    expect(users.byIdentity(carol.issuer, carol.subject)).toBeUndefined();
+  });
+
+  test("an invite code does not work after 7 days", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    const code = users.createInvite(admin);
+    now += 7 * DAY + 1;
+    expect(() => users.acceptInvite(code, bob)).toThrow(UserStoreError);
+  });
+
+  test("an existing user cannot burn an invite", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    const code = users.createInvite(admin);
+    expect(() => users.acceptInvite(code, alice)).toThrow(/already/);
+    expect(users.acceptInvite(code, bob).name).toBe("Bob");
+  });
+
+  test("invite codes are 128-bit random and stored hashed", () => {
+    const db = openDb(":memory:");
+    const store = new UserStore(db, clock);
+    const admin = store.claimAdmin(SETUP, SETUP, alice);
+    const code = store.createInvite(admin);
+    expect(Buffer.from(code, "base64url")).toHaveLength(16);
+    const dump = JSON.stringify(db.prepare("SELECT * FROM invites").all());
+    expect(dump).not.toContain(code);
+  });
+
+  test("only the admin can create invites, define roles and set roles", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    const member = users.acceptInvite(users.createInvite(admin), bob);
+    expect(() => users.createInvite(member)).toThrow(/admin/);
+    expect(() => users.defineRole(member, "Guitar")).toThrow(/admin/);
+    users.defineRole(admin, "Guitar");
+    expect(() => users.setRoles(member, member.id, ["Guitar"])).toThrow(/admin/);
+    // A forged User object claiming admin is not trusted.
+    expect(() => users.setRoles({ ...member, isAdmin: true }, member.id, ["Guitar"])).toThrow(/admin/);
+    expect(users.get(member.id)?.roles).toEqual([]);
+  });
+
+  test("admin defines roles and assigns them", () => {
+    const admin = users.claimAdmin(SETUP, SETUP, alice);
+    const member = users.acceptInvite(users.createInvite(admin), bob);
+    users.defineRole(admin, "Guitar");
+    users.defineRole(admin, "Vocals");
+    users.defineRole(admin, "Guitar");
+    expect(users.listRoles()).toEqual(["Guitar", "Vocals"]);
+    users.setRoles(admin, member.id, ["Vocals", "Guitar", "Vocals"]);
+    expect(users.get(member.id)?.roles).toEqual(["Guitar", "Vocals"]);
+    users.setRoles(admin, member.id, ["Vocals"]);
+    expect(users.get(member.id)?.roles).toEqual(["Vocals"]);
+    expect(() => users.setRoles(admin, member.id, ["Drums"])).toThrow(/role/);
+    expect(() => users.setRoles(admin, "nope", ["Vocals"])).toThrow(UserStoreError);
+    expect(() => users.defineRole(admin, "   ")).toThrow(UserStoreError);
+  });
+});
+
+// ---- routes -----------------------------------------------------------------
+
+/** Stub IdP: the authorization "code" is the subject of a known identity. */
+function stubProvider(identities: OidcIdentity[]) {
+  const calls: { authorize: Parameters<OidcProvider["authorizationUrl"]>[0][] } = { authorize: [] };
+  const provider: OidcProvider = {
+    async authorizationUrl(p) {
+      calls.authorize.push(p);
+      const u = new URL("https://idp.test/authorize");
+      u.searchParams.set("state", p.state);
+      u.searchParams.set("nonce", p.nonce);
+      u.searchParams.set("code_challenge", p.codeChallenge);
+      u.searchParams.set("redirect_uri", p.redirectUri);
+      return u.toString();
+    },
+    async exchange(p) {
+      const code = p.callbackUrl.searchParams.get("code");
+      const found = identities.find((i) => i.subject === code);
+      if (!found) throw new Error("bad code");
+      return found;
+    },
+  };
+  return { provider, calls };
+}
+
+describe("auth routes", () => {
+  let app: FastifyInstance;
+  let users: UserStore;
+  let calls: ReturnType<typeof stubProvider>["calls"];
+
+  function build(overrides: Partial<AuthConfig> = {}) {
+    now = Date.UTC(2026, 0, 1);
+    users = new UserStore(openDb(":memory:"), clock);
+    const stub = stubProvider([alice, bob, carol]);
+    calls = stub.calls;
+    app = Fastify();
+    registerAuthRoutes(app, users, {
+      baseUrl: "http://localhost:3000",
+      sessionSecret: SECRET,
+      setupToken: SETUP,
+      provider: stub.provider,
+      now: clock,
+      ...overrides,
+    });
+    app.get("/api/songs", { preHandler: requireUser }, async (req) => ({ songs: [], by: req.user?.name }));
+    app.get("/api/admin-only", { preHandler: requireAdmin }, async () => ({ ok: true }));
+    return app;
+  }
+
+  beforeEach(() => build());
+  afterEach(() => app.close());
+
+  /** Runs the login + callback round trip and returns the session cookie value. */
+  async function login(who: OidcIdentity): Promise<string> {
+    const start = await app.inject({ method: "GET", url: "/auth/login" });
+    expect(start.statusCode).toBe(302);
+    expect(start.headers.location).toMatch(/^https:\/\/idp\.test\/authorize\?/);
+    const flow = start.cookies.find((c) => c.name === "songbook_oidc");
+    expect(flow?.httpOnly).toBe(true);
+    const { state } = calls.authorize.at(-1)!;
+    const cb = await app.inject({
+      method: "GET",
+      url: `/auth/callback?code=${who.subject}&state=${state}`,
+      cookies: { songbook_oidc: flow!.value },
+    });
+    expect(cb.statusCode).toBe(302);
+    const session = cb.cookies.find((c) => c.name === SESSION_COOKIE);
+    expect(session).toBeDefined();
+    expect(session!.httpOnly).toBe(true);
+    expect(session!.sameSite).toBe("Lax");
+    return session!.value;
+  }
+
+  const as = (cookie: string) => ({ cookies: { [SESSION_COOKIE]: cookie } });
+
+  async function setupAdmin(): Promise<string> {
+    const pending = await login(alice);
+    const res = await app.inject({ method: "POST", url: "/api/setup", payload: { token: SETUP }, ...as(pending) });
+    expect(res.statusCode).toBe(200);
+    return res.cookies.find((c) => c.name === SESSION_COOKIE)!.value;
+  }
+
+  async function invite(adminCookie: string): Promise<string> {
+    const res = await app.inject({ method: "POST", url: "/api/invites", ...as(adminCookie) });
+    expect(res.statusCode).toBe(200);
+    const body = res.json() as { code: string; url: string };
+    expect(body.url).toBe(`http://localhost:3000/invite/${body.code}`);
+    return body.code;
+  }
+
+  async function memberSession(adminCookie: string, who = bob): Promise<string> {
+    const code = await invite(adminCookie);
+    const pending = await login(who);
+    const res = await app.inject({ method: "POST", url: `/api/invites/${code}/accept`, ...as(pending) });
+    expect(res.statusCode).toBe(200);
+    return res.cookies.find((c) => c.name === SESSION_COOKIE)!.value;
+  }
+
+  test("unauthenticated request to a protected route returns 401", async () => {
+    const res = await app.inject({ method: "GET", url: "/api/songs" });
+    expect(res.statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/api/me" })).statusCode).toBe(401);
+  });
+
+  test("login uses PKCE (S256), state and nonce", async () => {
+    await login(alice);
+    const p = calls.authorize[0]!;
+    expect(p.state.length).toBeGreaterThanOrEqual(22);
+    expect(p.nonce.length).toBeGreaterThanOrEqual(22);
+    expect(p.codeChallenge).toMatch(/^[A-Za-z0-9_-]{43}$/);
+    expect(p.redirectUri).toBe("http://localhost:3000/auth/callback");
+  });
+
+  test("callback rejects a mismatched state or a missing flow cookie", async () => {
+    const start = await app.inject({ method: "GET", url: "/auth/login" });
+    const flow = start.cookies.find((c) => c.name === "songbook_oidc")!;
+    const bad = await app.inject({
+      method: "GET",
+      url: "/auth/callback?code=alice&state=forged",
+      cookies: { songbook_oidc: flow.value },
+    });
+    expect(bad.statusCode).toBe(400);
+    const { state } = calls.authorize[0]!;
+    const noCookie = await app.inject({ method: "GET", url: `/auth/callback?code=alice&state=${state}` });
+    expect(noCookie.statusCode).toBe(400);
+  });
+
+  test("a pending session can see /api/me but not protected routes", async () => {
+    const pending = await login(alice);
+    const me = await app.inject({ method: "GET", url: "/api/me", ...as(pending) });
+    expect(me.statusCode).toBe(200);
+    expect(me.json()).toEqual({ pending: { name: "Alice" } });
+    expect((await app.inject({ method: "GET", url: "/api/songs", ...as(pending) })).statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/api/users", ...as(pending) })).statusCode).toBe(401);
+  });
+
+  test("wrong setup token is rejected; right token makes admin; second claim rejected", async () => {
+    const pending = await login(alice);
+    const wrong = await app.inject({ method: "POST", url: "/api/setup", payload: { token: "nope" }, ...as(pending) });
+    expect(wrong.statusCode).toBe(403);
+    const ok = await app.inject({ method: "POST", url: "/api/setup", payload: { token: SETUP }, ...as(pending) });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ user: { name: "Alice", isAdmin: true } });
+    const admin = ok.cookies.find((c) => c.name === SESSION_COOKIE)!.value;
+    const me = await app.inject({ method: "GET", url: "/api/me", ...as(admin) });
+    expect(me.json()).toMatchObject({ user: { name: "Alice", isAdmin: true } });
+
+    const bobPending = await login(bob);
+    const second = await app.inject({ method: "POST", url: "/api/setup", payload: { token: SETUP }, ...as(bobPending) });
+    expect(second.statusCode).toBe(409);
+  });
+
+  test("setup requires an OIDC session", async () => {
+    const res = await app.inject({ method: "POST", url: "/api/setup", payload: { token: SETUP } });
+    expect(res.statusCode).toBe(401);
+  });
+
+  test("logging in again as an existing user yields a full session", async () => {
+    await setupAdmin();
+    const again = await login(alice);
+    const me = await app.inject({ method: "GET", url: "/api/me", ...as(again) });
+    expect(me.json()).toMatchObject({ user: { name: "Alice", isAdmin: true } });
+  });
+
+  test("invite link works once", async () => {
+    const admin = await setupAdmin();
+    const code = await invite(admin);
+    const bobPending = await login(bob);
+    const ok = await app.inject({ method: "POST", url: `/api/invites/${code}/accept`, ...as(bobPending) });
+    expect(ok.statusCode).toBe(200);
+    expect(ok.json()).toMatchObject({ user: { name: "Bob", isAdmin: false } });
+    const carolPending = await login(carol);
+    const again = await app.inject({ method: "POST", url: `/api/invites/${code}/accept`, ...as(carolPending) });
+    expect(again.statusCode).toBe(404);
+  });
+
+  test("invite link does not work after expiry", async () => {
+    const admin = await setupAdmin();
+    const code = await invite(admin);
+    now += 7 * DAY + 1;
+    const bobPending = await login(bob);
+    const res = await app.inject({ method: "POST", url: `/api/invites/${code}/accept`, ...as(bobPending) });
+    expect(res.statusCode).toBe(404);
+  });
+
+  test("member gets 403 on admin routes, 200 on member routes", async () => {
+    const admin = await setupAdmin();
+    const member = await memberSession(admin);
+    expect((await app.inject({ method: "GET", url: "/api/users", ...as(member) })).statusCode).toBe(403);
+    expect((await app.inject({ method: "GET", url: "/api/roles", ...as(member) })).statusCode).toBe(403);
+    expect((await app.inject({ method: "POST", url: "/api/invites", ...as(member) })).statusCode).toBe(403);
+    expect((await app.inject({ method: "GET", url: "/api/admin-only", ...as(member) })).statusCode).toBe(403);
+    const songs = await app.inject({ method: "GET", url: "/api/songs", ...as(member) });
+    expect(songs.statusCode).toBe(200);
+    expect(songs.json()).toEqual({ songs: [], by: "Bob" });
+  });
+
+  test("non-admin setRoles is rejected", async () => {
+    const admin = await setupAdmin();
+    const member = await memberSession(admin);
+    await app.inject({ method: "POST", url: "/api/roles", payload: { name: "Guitar" }, ...as(admin) });
+    const bobId = users.byIdentity(bob.issuer, bob.subject)!.id;
+    const res = await app.inject({
+      method: "PUT",
+      url: `/api/users/${bobId}/roles`,
+      payload: { roles: ["Guitar"] },
+      ...as(member),
+    });
+    expect(res.statusCode).toBe(403);
+    expect(users.get(bobId)?.roles).toEqual([]);
+  });
+
+  test("admin manages roles and members", async () => {
+    const admin = await setupAdmin();
+    await memberSession(admin);
+    const created = await app.inject({ method: "POST", url: "/api/roles", payload: { name: "Guitar" }, ...as(admin) });
+    expect(created.statusCode).toBe(201);
+    const roles = await app.inject({ method: "GET", url: "/api/roles", ...as(admin) });
+    expect(roles.json()).toEqual({ roles: ["Guitar"] });
+    const bobId = users.byIdentity(bob.issuer, bob.subject)!.id;
+    const set = await app.inject({
+      method: "PUT",
+      url: `/api/users/${bobId}/roles`,
+      payload: { roles: ["Guitar"] },
+      ...as(admin),
+    });
+    expect(set.statusCode).toBe(200);
+    expect(set.json()).toMatchObject({ user: { id: bobId, roles: ["Guitar"] } });
+    const unknown = await app.inject({
+      method: "PUT",
+      url: `/api/users/${bobId}/roles`,
+      payload: { roles: ["Drums"] },
+      ...as(admin),
+    });
+    expect(unknown.statusCode).toBe(400);
+    const missing = await app.inject({ method: "PUT", url: "/api/users/nope/roles", payload: { roles: [] }, ...as(admin) });
+    expect(missing.statusCode).toBe(404);
+    const list = await app.inject({ method: "GET", url: "/api/users", ...as(admin) });
+    expect(list.json().users.map((u: { name: string }) => u.name)).toEqual(["Alice", "Bob"]);
+  });
+
+  test("a tampered session cookie is rejected", async () => {
+    const admin = await setupAdmin();
+    const member = await memberSession(admin);
+    // Swap the signed payload for the admin's while keeping the member's signature.
+    const [adminPayload] = admin.split(".");
+    const sig = member.slice(member.lastIndexOf("."));
+    const forged = `${adminPayload}${sig}`;
+    expect((await app.inject({ method: "GET", url: "/api/users", ...as(forged) })).statusCode).toBe(401);
+    const flipped = member.slice(0, 5) + (member[5] === "A" ? "B" : "A") + member.slice(6);
+    expect((await app.inject({ method: "GET", url: "/api/songs", ...as(flipped) })).statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/api/songs", ...as("garbage") })).statusCode).toBe(401);
+  });
+
+  test("sessions expire after 7 days", async () => {
+    const admin = await setupAdmin();
+    now += 7 * DAY + 1;
+    expect((await app.inject({ method: "GET", url: "/api/me", ...as(admin) })).statusCode).toBe(401);
+  });
+
+  test("cookies are Secure when baseUrl is https", async () => {
+    await app.close();
+    build({ baseUrl: "https://songs.example.com" });
+    const start = await app.inject({ method: "GET", url: "/auth/login" });
+    expect(start.cookies.find((c) => c.name === "songbook_oidc")?.secure).toBe(true);
+    const flow = start.cookies.find((c) => c.name === "songbook_oidc")!;
+    const cb = await app.inject({
+      method: "GET",
+      url: `/auth/callback?code=alice&state=${calls.authorize[0]!.state}`,
+      cookies: { songbook_oidc: flow.value },
+    });
+    expect(cb.cookies.find((c) => c.name === SESSION_COOKIE)?.secure).toBe(true);
+  });
+
+  test("registerAuthRoutes refuses a missing or short session secret", () => {
+    const a = Fastify();
+    expect(() => registerAuthRoutes(a, users, { ...baseCfg(), sessionSecret: "" })).toThrow(/SESSION_SECRET/);
+    expect(() => registerAuthRoutes(Fastify(), users, { ...baseCfg(), sessionSecret: "short" })).toThrow(
+      /SESSION_SECRET/,
+    );
+  });
+
+  test("logout clears the session cookie", async () => {
+    const admin = await setupAdmin();
+    const res = await app.inject({ method: "POST", url: "/auth/logout", ...as(admin) });
+    expect(res.statusCode).toBe(204);
+    const cleared = res.cookies.find((c) => c.name === SESSION_COOKIE)!;
+    expect(cleared.value).toBe("");
+  });
+});
+
+function baseCfg(): AuthConfig {
+  return {
+    baseUrl: "http://localhost:3000",
+    sessionSecret: SECRET,
+    setupToken: SETUP,
+    provider: stubProvider([]).provider,
+  };
+}

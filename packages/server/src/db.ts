@@ -43,6 +43,24 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS user_identities (
+  issuer TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
+  PRIMARY KEY (issuer, subject)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS roles_name ON roles (name);
+CREATE TABLE IF NOT EXISTS user_roles (
+  user_id TEXT NOT NULL REFERENCES users(id),
+  role_id TEXT NOT NULL REFERENCES roles(id),
+  PRIMARY KEY (user_id, role_id)
+);
+CREATE TABLE IF NOT EXISTS invites (
+  code_hash TEXT PRIMARY KEY,
+  created_by TEXT NOT NULL REFERENCES users(id),
+  expires_at INTEGER NOT NULL,
+  used_by TEXT REFERENCES users(id)
+);
 `;
 
 export function openDb(path: string): Db {
