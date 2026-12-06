@@ -1,0 +1,179 @@
+import { IDBFactory } from "fake-indexeddb";
+import { beforeEach, describe, expect, test, vi } from "vitest";
+import { openLibrary, readStatus } from "../src/lib/db";
+import { syncIfStale, syncNow } from "../src/lib/sync";
+
+const song = (id: string, version = 1) => ({
+  id,
+  version,
+  source: `title: ${id}\n`,
+  renders: { blocks: {}, chords: {}, chordErrors: {} },
+});
+
+const payload = (revision: number, ids: string[]) => ({
+  revision,
+  songs: ids.map((id) => song(id)),
+  playlists: [{ id: "p1", name: "Practice", songIds: ids }],
+  setlists: [{ id: "s1", name: "Gig", entries: ids.map((songId) => ({ songId })) }],
+  roles: ["guitar"],
+  me: { id: "u1", name: "Alice", isAdmin: true, roles: ["guitar"] },
+  errors: [{ id: "broken", errors: [{ message: "bad" }] }],
+});
+
+const json = (body: unknown, status = 200) =>
+  new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+const fetchReturning = (...responses: (() => Response | Promise<Response>)[]) => {
+  const fn = vi.fn<typeof fetch>();
+  for (const r of responses) fn.mockImplementationOnce(async () => r());
+  return fn;
+};
+
+async function songIds(): Promise<string[]> {
+  const db = await openLibrary();
+  try {
+    return (await db.getAll("songs")).map((s) => s.id).sort();
+  } finally {
+    db.close();
+  }
+}
+
+async function seed(): Promise<void> {
+  const result = await syncNow(fetchReturning(() => json(payload(5, ["a", "b"]))));
+  expect(result).toEqual({ ok: true, revision: 5 });
+}
+
+beforeEach(() => {
+  globalThis.indexedDB = new IDBFactory();
+});
+
+describe("syncNow", () => {
+  test("a successful sync fills every store and records the revision", async () => {
+    const fetchImpl = fetchReturning(() => json(payload(5, ["a", "b"])));
+    expect(await syncNow(fetchImpl)).toEqual({ ok: true, revision: 5 });
+    expect(fetchImpl).toHaveBeenCalledWith("/api/sync", expect.anything());
+
+    const db = await openLibrary();
+    expect(await db.get("songs", "a")).toEqual(song("a"));
+    expect(await db.count("songs")).toBe(2);
+    expect(await db.get("playlists", "p1")).toEqual({ id: "p1", name: "Practice", songIds: ["a", "b"] });
+    expect(await db.count("setlists")).toBe(1);
+    expect(await db.get("meta", "revision")).toBe(5);
+    expect(await db.get("meta", "roles")).toEqual(["guitar"]);
+    expect(await db.get("meta", "me")).toMatchObject({ name: "Alice" });
+    expect(await db.get("meta", "errors")).toHaveLength(1);
+    expect(typeof (await db.get("meta", "syncedAt"))).toBe("number");
+    const status = await readStatus(db);
+    expect(status).toMatchObject({ revision: 5, songCount: 2 });
+    db.close();
+  });
+
+  test("a body that fails midway leaves the previous cache intact", async () => {
+    await seed();
+    const truncated = () =>
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new TextEncoder().encode('{"revision":6,"songs":[{"id":"c"'));
+            controller.error(new TypeError("connection reset"));
+          },
+        }),
+        { status: 200 },
+      );
+    expect(await syncNow(fetchReturning(truncated))).toEqual({ ok: false, reason: "error" });
+    expect(await songIds()).toEqual(["a", "b"]);
+    const db = await openLibrary();
+    expect(await db.get("songs", "a")).toEqual(song("a"));
+    expect(await db.get("meta", "revision")).toBe(5);
+    db.close();
+  });
+
+  test("a non-JSON body leaves the cache intact", async () => {
+    await seed();
+    const html = () => new Response("<html>oops</html>", { status: 200 });
+    expect(await syncNow(fetchReturning(html))).toEqual({ ok: false, reason: "error" });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a response missing songs leaves the cache intact", async () => {
+    await seed();
+    const { songs: _songs, ...missing } = payload(6, ["c"]);
+    expect(await syncNow(fetchReturning(() => json(missing)))).toEqual({ ok: false, reason: "error" });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a song without an id is rejected before anything is written", async () => {
+    await seed();
+    const bad = payload(6, ["c"]);
+    bad.songs.push({ version: 1, source: "", renders: null } as unknown as ReturnType<typeof song>);
+    expect(await syncNow(fetchReturning(() => json(bad)))).toEqual({ ok: false, reason: "error" });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a 500 returns error and leaves the cache intact", async () => {
+    await seed();
+    expect(await syncNow(fetchReturning(() => json({ error: "boom" }, 500)))).toEqual({
+      ok: false,
+      reason: "error",
+    });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a 401 returns unauthorized and leaves the cache intact", async () => {
+    await seed();
+    expect(await syncNow(fetchReturning(() => json({ error: "unauthorized" }, 401)))).toEqual({
+      ok: false,
+      reason: "unauthorized",
+    });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a fetch that throws returns offline and leaves the cache intact", async () => {
+    await seed();
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("Failed to fetch"));
+    expect(await syncNow(fetchImpl)).toEqual({ ok: false, reason: "offline" });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("a second sync fully replaces the cache, removing songs gone from the server", async () => {
+    await seed();
+    const next = payload(7, ["b", "c"]);
+    next.playlists = [];
+    expect(await syncNow(fetchReturning(() => json(next)))).toEqual({ ok: true, revision: 7 });
+    expect(await songIds()).toEqual(["b", "c"]);
+    const db = await openLibrary();
+    expect(await db.count("playlists")).toBe(0);
+    expect(await db.get("meta", "revision")).toBe(7);
+    db.close();
+  });
+});
+
+describe("syncIfStale", () => {
+  test("skips the full sync when the server revision matches the cache", async () => {
+    await seed();
+    const fetchImpl = fetchReturning(() => json({ revision: 5 }));
+    expect(await syncIfStale(fetchImpl)).toEqual({ ok: true, revision: 5 });
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(fetchImpl).toHaveBeenCalledWith("/api/sync/revision", expect.anything());
+  });
+
+  test("runs a full sync when the server revision differs", async () => {
+    await seed();
+    const fetchImpl = fetchReturning(
+      () => json({ revision: 6 }),
+      () => json(payload(6, ["z"])),
+    );
+    expect(await syncIfStale(fetchImpl)).toEqual({ ok: true, revision: 6 });
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(await songIds()).toEqual(["z"]);
+  });
+
+  test("reports unauthorized and offline from the revision check", async () => {
+    expect(await syncIfStale(fetchReturning(() => json({}, 401)))).toEqual({
+      ok: false,
+      reason: "unauthorized",
+    });
+    const offline = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("Failed to fetch"));
+    expect(await syncIfStale(offline)).toEqual({ ok: false, reason: "offline" });
+  });
+});

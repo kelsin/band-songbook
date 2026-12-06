@@ -1,0 +1,130 @@
+import {
+  getMeta,
+  type LibraryDb,
+  type Me,
+  openLibrary,
+  type Playlist,
+  type Setlist,
+  type SongErrors,
+  type SongRecord,
+  STORES,
+} from "./db";
+
+export type SyncResult =
+  | { ok: true; revision: number }
+  | { ok: false; reason: "offline" | "unauthorized" | "error" };
+
+type SyncPayload = {
+  revision: number;
+  songs: SongRecord[];
+  playlists: Playlist[];
+  setlists: Setlist[];
+  roles: string[];
+  me: Me;
+  errors: SongErrors[];
+};
+
+const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
+const isRevision = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+/** Every record we key by `id` must have a string id, or the put would fail mid-transaction. */
+const allKeyed = (x: unknown): boolean => Array.isArray(x) && x.every((r) => isObject(r) && typeof r.id === "string");
+
+function isPayload(x: unknown): x is SyncPayload {
+  return (
+    isObject(x) &&
+    isRevision(x.revision) &&
+    allKeyed(x.songs) &&
+    allKeyed(x.playlists) &&
+    allKeyed(x.setlists) &&
+    Array.isArray(x.roles) &&
+    Array.isArray(x.errors) &&
+    isObject(x.me)
+  );
+}
+
+type Fetched = { ok: true; body: unknown } | { ok: false; reason: "offline" | "unauthorized" | "error" };
+
+/** GET a JSON body in full. Nothing here touches the cache. */
+async function getJson(fetchImpl: typeof fetch, url: string): Promise<Fetched> {
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return { ok: false, reason: "offline" };
+  let res: Response;
+  try {
+    res = await fetchImpl(url, { credentials: "same-origin", cache: "no-store" });
+  } catch {
+    return { ok: false, reason: "offline" };
+  }
+  if (res.status === 401) return { ok: false, reason: "unauthorized" };
+  if (!res.ok) return { ok: false, reason: "error" };
+  try {
+    return { ok: true, body: await res.json() };
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+}
+
+/** Replace every store in one transaction: either all of it lands or none of it does. */
+async function replaceAll(db: LibraryDb, data: SyncPayload): Promise<void> {
+  const tx = db.transaction(STORES, "readwrite");
+  const songs = tx.objectStore("songs");
+  const playlists = tx.objectStore("playlists");
+  const setlists = tx.objectStore("setlists");
+  const meta = tx.objectStore("meta");
+  await Promise.all([
+    songs.clear(),
+    playlists.clear(),
+    setlists.clear(),
+    meta.clear(),
+    ...data.songs.map((s) => songs.put(s)),
+    ...data.playlists.map((p) => playlists.put(p)),
+    ...data.setlists.map((s) => setlists.put(s)),
+    meta.put(data.revision, "revision"),
+    meta.put(data.roles, "roles"),
+    meta.put(data.me, "me"),
+    meta.put(data.errors, "errors"),
+    meta.put(Date.now(), "syncedAt"),
+    tx.done,
+  ]);
+}
+
+async function withLibrary<T>(fn: (db: LibraryDb) => Promise<T>): Promise<T> {
+  const db = await openLibrary();
+  try {
+    return await fn(db);
+  } finally {
+    db.close();
+  }
+}
+
+/**
+ * Download the whole library and swap it into IndexedDB. The response is
+ * fetched, parsed and validated before anything is written, and the write is a
+ * single transaction, so any failure leaves the previous cache as it was.
+ */
+export async function syncNow(fetchImpl: typeof fetch = fetch): Promise<SyncResult> {
+  const fetched = await getJson(fetchImpl, "/api/sync");
+  if (!fetched.ok) return fetched;
+  const data = fetched.body;
+  if (!isPayload(data)) return { ok: false, reason: "error" };
+  try {
+    await withLibrary((db) => replaceAll(db, data));
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+  return { ok: true, revision: data.revision };
+}
+
+/** Run a full sync only when the server's revision differs from the cached one. */
+export async function syncIfStale(fetchImpl: typeof fetch = fetch): Promise<SyncResult> {
+  const fetched = await getJson(fetchImpl, "/api/sync/revision");
+  if (!fetched.ok) return fetched;
+  const body = fetched.body;
+  if (!isObject(body) || !isRevision(body.revision)) return { ok: false, reason: "error" };
+  let cached: number | undefined;
+  try {
+    cached = await withLibrary((db) => getMeta(db, "revision"));
+  } catch {
+    return { ok: false, reason: "error" };
+  }
+  if (cached === body.revision) return { ok: true, revision: cached };
+  return syncNow(fetchImpl);
+}
