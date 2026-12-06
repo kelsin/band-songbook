@@ -86,6 +86,28 @@ test("missing title is an error on line 1", () => {
   if (!r.ok) expect(r.errors[0]!.line).toBe(1);
 });
 
+test("a numeric title or artist is read as text", () => {
+  const s = ok("---\ntitle: 1979\nartist: 22\n---\n");
+  expect(s.meta.title).toBe("1979");
+  expect(s.meta.artist).toBe("22");
+  expect(ok(serializeSong(s)).meta.title).toBe("1979");
+});
+
+test("a title or artist that is not text gets a specific error", () => {
+  const msgs = (src: string) => {
+    const r = parseSong(src);
+    return r.ok ? [] : r.errors.map((e) => e.message);
+  };
+  expect(msgs("---\ntitle: [a, b]\n---\n")).toEqual(["title must be text"]);
+  expect(msgs("---\ntitle: true\n---\n")).toEqual(["title must be text"]);
+  expect(msgs("---\ntitle: X\nartist: {a: 1}\n---\n")).toEqual(["artist must be text"]);
+  expect(msgs("---\ntitle: ''\n---\n")).toEqual(["Header is missing a title"]);
+});
+
+test("an empty artist is no artist", () => {
+  expect(ok("---\ntitle: X\nartist:\n---\n").meta.artist).toBeUndefined();
+});
+
 test("unclosed ly fence names its start line", () => {
   const r = parseSong("---\ntitle: X\n---\n\n## A\n```ly guitar\nc4 d\n");
   expect(r.ok).toBe(false);

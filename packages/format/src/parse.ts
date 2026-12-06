@@ -22,6 +22,14 @@ function parseDuration(v: unknown): number | undefined | null {
   return m ? Number(m[1]) * 60 + Number(m[2]) : null;
 }
 
+/** A text field: numbers count as text; null when present but not text. */
+function text(v: unknown): string | undefined | null {
+  if (v === undefined || v === null) return undefined;
+  if (typeof v === "string") return v.trim();
+  if (typeof v === "number") return String(v);
+  return null;
+}
+
 function strList(v: unknown): string[] | null {
   if (v === undefined || v === null) return [];
   if (typeof v === "string") return [v];
@@ -55,8 +63,11 @@ function parseHeader(
   }
   const h = raw as Record<string, unknown>;
   const before = errors.length;
-  const title = typeof h.title === "string" ? h.title.trim() : "";
-  if (!title) errors.push({ line: 1, message: "Header is missing a title" });
+  const title = text(h.title);
+  if (title === null) errors.push({ line: 1, message: "title must be text" });
+  else if (!title) errors.push({ line: 1, message: "Header is missing a title" });
+  const artist = text(h.artist);
+  if (artist === null) errors.push({ line: 1, message: "artist must be text" });
   const tags = strList(h.tags);
   if (!tags) errors.push({ line: 1, message: "tags must be a list" });
   const youtube = strList(h.youtube);
@@ -72,13 +83,13 @@ function parseHeader(
   }
   if (errors.length > before) return { end: close + 1 };
   const meta: SongMeta = {
-    title,
+    title: title!,
     tuning: tuning!,
     tags: tags!,
     archived: h.archived === true,
     youtube: youtube!,
   };
-  if (h.artist !== undefined) meta.artist = String(h.artist);
+  if (artist !== undefined && artist !== null) meta.artist = artist;
   if (duration !== undefined && duration !== null) meta.duration = duration;
   return { meta, end: close + 1 };
 }
