@@ -1,0 +1,9 @@
+.svg svg {
+  max-width: 100%;
+  height: auto;
+}
+@media (prefers-color-scheme: dark) {
+  .svg svg {
+    filter: invert(1) hue-rotate(180deg);
+  }
+}
