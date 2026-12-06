@@ -9,6 +9,7 @@ import LibraryList from "../src/lib/components/LibraryList.svelte";
 import { afterMutation, staleText } from "../src/lib/syncState";
 import AdminPage from "../src/routes/admin/+page.svelte";
 import PlaylistView from "../src/lib/components/PlaylistView.svelte";
+import PlaylistsList from "../src/lib/components/PlaylistsList.svelte";
 
 const song = (id: string, title: string, extra: { artist?: string; tuning?: string; tags?: string; archived?: boolean } = {}): SongRecord => ({
   id,
@@ -161,5 +162,20 @@ describe("components", () => {
     render(PlaylistView, { id: "p" });
     await screen.findByText("(song not synced)");
     await waitFor(() => expect(screen.getByRole("link", { name: "Apple" })).toBeTruthy());
+  });
+
+  test("deleting a playlist asks first and only deletes when confirmed", async () => {
+    const fetchSpy = vi.fn(async () => new Response(null, { status: 204 }));
+    vi.stubGlobal("fetch", fetchSpy);
+    const confirmSpy = vi.fn(() => false);
+    vi.stubGlobal("confirm", confirmSpy);
+    await seed({ id: "u", name: "U", isAdmin: false, roles: [] }, [{ id: "p", name: "Gig", songIds: [] }]);
+    render(PlaylistsList);
+    await fireEvent.click(await screen.findByRole("button", { name: "Delete" }));
+    expect(confirmSpy).toHaveBeenCalledWith('Delete playlist "Gig" for everyone?');
+    expect(fetchSpy).not.toHaveBeenCalled();
+    confirmSpy.mockReturnValue(true);
+    await fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("/api/playlists/p", expect.objectContaining({ method: "DELETE" })));
   });
 });

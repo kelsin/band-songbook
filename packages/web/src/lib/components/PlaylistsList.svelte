@@ -37,6 +37,10 @@
     const name = prompt("Rename playlist", p.name)?.trim();
     if (name) await run(api.savePlaylist(p.id, name, p.songIds));
   }
+
+  async function remove(p: Playlist) {
+    if (confirm(`Delete playlist "${p.name}" for everyone?`)) await run(api.deletePlaylist(p.id));
+  }
 </script>
 
 <main>
@@ -51,7 +55,7 @@
       <li>
         <a href={`/playlists/${p.id}`}>{p.name}</a> ({p.songIds.length})
         <button type="button" onclick={() => rename(p)}>Rename</button>
-        <button type="button" onclick={() => run(api.deletePlaylist(p.id))}>Delete</button>
+        <button type="button" onclick={() => remove(p)}>Delete</button>
       </li>
     {:else}
       <li>No playlists.</li>
