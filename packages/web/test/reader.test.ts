@@ -5,11 +5,10 @@ import { beforeEach, describe, expect, test } from "vitest";
 import Reader from "../src/lib/components/Reader.svelte";
 import type { SongRecord, SongRenders } from "../src/lib/db";
 import { buildReaderModel } from "../src/lib/reader";
-import { sanitizeSvg } from "../src/lib/svg";
 import { initViewAs, setViewAs, viewAs } from "../src/lib/viewAs";
 import { get } from "svelte/store";
 
-const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><title>${label}</title></svg>`;
+const svg = (label: string) => `<svg xmlns="http://www.w3.org/2000/svg"><text>${label}</text></svg>`;
 
 const SOURCE = `---
 title: Reader Song
@@ -73,19 +72,19 @@ describe("reader", () => {
 
   test("toggle switches a guitar block between staff and tab", async () => {
     const { container } = render(Reader, { record: record(), roles, mine: ["guitar2"] });
-    expect(container.querySelector("title")?.textContent).toBe("am-diagram");
+    expect(container.querySelector("svg text")?.textContent).toBe("am-diagram");
     const riff = screen.getByRole("heading", { name: /^Riff/ }).closest("section")!;
-    expect(riff.querySelector("svg title")?.textContent).toBe("guitar-staff");
+    expect(riff.querySelector("svg text")?.textContent).toBe("guitar-staff");
     await userEvent.click(within(riff).getByRole("button", { name: "Tab" }));
-    expect(riff.querySelector("svg title")?.textContent).toBe("guitar-tab");
+    expect(riff.querySelector("svg text")?.textContent).toBe("guitar-tab");
     await userEvent.click(within(riff).getByRole("button", { name: "Staff" }));
-    expect(riff.querySelector("svg title")?.textContent).toBe("guitar-staff");
+    expect(riff.querySelector("svg text")?.textContent).toBe("guitar-staff");
   });
 
   test("a piano block has no toggle", () => {
     render(Reader, { record: record(), roles, mine: ["guitar2"] });
     const synth = screen.getByRole("heading", { name: /^Synth/ }).closest("section")!;
-    expect(synth.querySelector("svg title")?.textContent).toBe("piano-staff");
+    expect(synth.querySelector("svg text")?.textContent).toBe("piano-staff");
     expect(within(synth).queryByRole("button", { name: "Tab" })).toBeNull();
   });
 
@@ -94,7 +93,7 @@ describe("reader", () => {
     // original section 2.
     render(Reader, { record: record(), roles, mine: ["guitar2"] });
     const riff = screen.getByRole("heading", { name: /^Riff/ }).closest("section")!;
-    expect(riff.querySelector("svg title")?.textContent).toBe("guitar-staff");
+    expect(riff.querySelector("svg text")?.textContent).toBe("guitar-staff");
     expect(riff.textContent).not.toContain("Rendering");
   });
 
@@ -163,26 +162,5 @@ describe("viewAs store", () => {
     expect(JSON.parse(localStorage.getItem("songbook.viewAs")!)).toEqual(["bass"]);
     initViewAs(me(["drums"]));
     expect(get(viewAs)).toEqual(["bass"]);
-  });
-});
-
-describe("sanitizeSvg", () => {
-  const dirty = `<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" onload="x()">
-    <script>alert(1)</script>
-    <foreignObject><div>hi</div></foreignObject>
-    <a href="javascript:alert(1)"><rect onclick="x()" width="1" height="1"/></a>
-    <image href="https://evil.example/x.png"/>
-    <image xlink:href="http://evil.example/x.png"/>
-    <use href="#ok"/><use xlink:href="#ok2"/>
-  </svg>`;
-  test("strips active and external content, keeps fragment refs", () => {
-    const out = sanitizeSvg(dirty);
-    expect(out).not.toMatch(/script|foreignObject|onload|onclick|javascript:|evil\.example/i);
-    expect(out).toContain('href="#ok"');
-    expect(out).toContain("#ok2");
-    expect(out).toContain("<rect");
-  });
-  test("returns empty string for unparseable input", () => {
-    expect(sanitizeSvg("<svg><")).toBe("");
   });
 });

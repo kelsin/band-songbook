@@ -7,3 +7,7 @@
     filter: invert(1) hue-rotate(180deg);
   }
 }
+/* LilyPond's own <style> is stripped by the sanitiser; keep its one rule. */
+.svg tspan {
+  white-space: pre;
+}
