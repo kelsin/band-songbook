@@ -110,6 +110,47 @@ describe("syncNow", () => {
     expect(await songIds()).toEqual(["a", "b"]);
   });
 
+  test("a put that throws midway aborts the whole write, leaving every store intact", async () => {
+    await seed();
+    const realPut = IDBObjectStore.prototype.put;
+    let songPuts = 0;
+    const spy = vi.spyOn(IDBObjectStore.prototype, "put").mockImplementation(function (
+      this: IDBObjectStore,
+      ...args: Parameters<IDBObjectStore["put"]>
+    ) {
+      if (this.name === "songs" && ++songPuts === 2) throw new DOMException("boom", "DataError");
+      return realPut.apply(this, args);
+    });
+    try {
+      expect(await syncNow(fetchReturning(() => json(payload(6, ["c", "d", "e"]))))).toEqual({
+        ok: false,
+        reason: "error",
+      });
+    } finally {
+      spy.mockRestore();
+    }
+    expect(await songIds()).toEqual(["a", "b"]);
+    const db = await openLibrary();
+    expect(await db.get("playlists", "p1")).toEqual({ id: "p1", name: "Practice", songIds: ["a", "b"] });
+    expect(await db.count("setlists")).toBe(1);
+    expect(await db.get("meta", "revision")).toBe(5);
+    db.close();
+  });
+
+  const malformed: [string, (p: ReturnType<typeof payload>) => unknown][] = [
+    ["a song missing source", (p) => ({ ...p, songs: [{ ...p.songs[0], source: undefined }] })],
+    ["a song whose renders lack blocks", (p) => ({ ...p, songs: [{ ...p.songs[0], renders: {} }] })],
+    ["a me missing isAdmin", (p) => ({ ...p, me: { id: "u1", name: "Alice", roles: [] } })],
+    ["non-string roles", (p) => ({ ...p, roles: [1] })],
+    ["errors entries without an errors array", (p) => ({ ...p, errors: [{ id: "x" }] })],
+  ];
+  test.each(malformed)("%s is rejected and leaves the cache intact", async (_name, mutate) => {
+    await seed();
+    const body = mutate(payload(6, ["c"]));
+    expect(await syncNow(fetchReturning(() => json(body)))).toEqual({ ok: false, reason: "error" });
+    expect(await songIds()).toEqual(["a", "b"]);
+  });
+
   test("a 500 returns error and leaves the cache intact", async () => {
     await seed();
     expect(await syncNow(fetchReturning(() => json({ error: "boom" }, 500)))).toEqual({

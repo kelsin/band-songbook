@@ -26,19 +26,35 @@ type SyncPayload = {
 
 const isObject = (x: unknown): x is Record<string, unknown> => typeof x === "object" && x !== null;
 const isRevision = (x: unknown): x is number => typeof x === "number" && Number.isFinite(x);
+const isStrings = (x: unknown): boolean => Array.isArray(x) && x.every((s) => typeof s === "string");
+const arrayOf = (x: unknown, ok: (r: Record<string, unknown>) => boolean): boolean =>
+  Array.isArray(x) && x.every((r) => isObject(r) && ok(r));
 /** Every record we key by `id` must have a string id, or the put would fail mid-transaction. */
-const allKeyed = (x: unknown): boolean => Array.isArray(x) && x.every((r) => isObject(r) && typeof r.id === "string");
+const hasId = (r: Record<string, unknown>) => typeof r.id === "string";
+
+const isSong = (s: Record<string, unknown>) =>
+  hasId(s) &&
+  typeof s.version === "number" &&
+  typeof s.source === "string" &&
+  (s.renders === null || (isObject(s.renders) && isObject(s.renders.blocks) && isObject(s.renders.chords)));
+
+const isMe = (m: unknown) =>
+  isObject(m) &&
+  typeof m.id === "string" &&
+  typeof m.name === "string" &&
+  typeof m.isAdmin === "boolean" &&
+  isStrings(m.roles);
 
 function isPayload(x: unknown): x is SyncPayload {
   return (
     isObject(x) &&
     isRevision(x.revision) &&
-    allKeyed(x.songs) &&
-    allKeyed(x.playlists) &&
-    allKeyed(x.setlists) &&
-    Array.isArray(x.roles) &&
-    Array.isArray(x.errors) &&
-    isObject(x.me)
+    arrayOf(x.songs, isSong) &&
+    arrayOf(x.playlists, hasId) &&
+    arrayOf(x.setlists, hasId) &&
+    isStrings(x.roles) &&
+    isMe(x.me) &&
+    arrayOf(x.errors, (e) => hasId(e) && Array.isArray(e.errors))
   );
 }
 
@@ -62,28 +78,46 @@ async function getJson(fetchImpl: typeof fetch, url: string): Promise<Fetched> {
   }
 }
 
-/** Replace every store in one transaction: either all of it lands or none of it does. */
+/**
+ * Replace every store in one transaction: either all of it lands or none of it
+ * does. A failed request (or a put that throws synchronously) does not abort an
+ * IndexedDB transaction by itself, so any error aborts it explicitly; otherwise
+ * it would auto-commit with the stores cleared and only some records written.
+ */
 async function replaceAll(db: LibraryDb, data: SyncPayload): Promise<void> {
   const tx = db.transaction(STORES, "readwrite");
-  const songs = tx.objectStore("songs");
-  const playlists = tx.objectStore("playlists");
-  const setlists = tx.objectStore("setlists");
-  const meta = tx.objectStore("meta");
-  await Promise.all([
-    songs.clear(),
-    playlists.clear(),
-    setlists.clear(),
-    meta.clear(),
-    ...data.songs.map((s) => songs.put(s)),
-    ...data.playlists.map((p) => playlists.put(p)),
-    ...data.setlists.map((s) => setlists.put(s)),
-    meta.put(data.revision, "revision"),
-    meta.put(data.roles, "roles"),
-    meta.put(data.me, "me"),
-    meta.put(data.errors, "errors"),
-    meta.put(Date.now(), "syncedAt"),
-    tx.done,
-  ]);
+  // tx.done rejects once aborted; that rejection is expected, not unhandled.
+  tx.done.catch(() => {});
+  // Requests already issued when a later put throws reject on abort too.
+  const pending: Promise<unknown>[] = [];
+  const track = (p: Promise<unknown>) => {
+    p.catch(() => {});
+    pending.push(p);
+  };
+  try {
+    const songs = tx.objectStore("songs");
+    const playlists = tx.objectStore("playlists");
+    const setlists = tx.objectStore("setlists");
+    const meta = tx.objectStore("meta");
+    for (const store of [songs, playlists, setlists, meta]) track(store.clear());
+    for (const s of data.songs) track(songs.put(s));
+    for (const p of data.playlists) track(playlists.put(p));
+    for (const s of data.setlists) track(setlists.put(s));
+    track(meta.put(data.revision, "revision"));
+    track(meta.put(data.roles, "roles"));
+    track(meta.put(data.me, "me"));
+    track(meta.put(data.errors, "errors"));
+    track(meta.put(Date.now(), "syncedAt"));
+    await Promise.all(pending);
+  } catch (err) {
+    try {
+      tx.abort();
+    } catch {
+      // already finished or aborted
+    }
+    throw err;
+  }
+  await tx.done;
 }
 
 async function withLibrary<T>(fn: (db: LibraryDb) => Promise<T>): Promise<T> {
