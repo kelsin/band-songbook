@@ -1,8 +1,8 @@
 import { expect, test } from "vitest";
-import { visibleSections, type Song } from "../src/index";
+import { visibleSections, parseTuning, type Song } from "../src/index";
 
 const song: Song = {
-  meta: { title: "t", tuning: "E Standard" as never, tags: [], archived: false, youtube: [] },
+  meta: { title: "t", tuning: parseTuning("standard"), tags: [], archived: false, youtube: [] },
   sections: [
     { title: "Verse", roles: [], blocks: [] },
     { title: "G2", roles: ["guitar2"], blocks: [] },

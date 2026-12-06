@@ -1,9 +1,9 @@
 import { expect, test } from "vitest";
-import { extractChords, type Song } from "../src/index";
+import { extractChords, parseTuning, type Song } from "../src/index";
 
 test("unique chords in first-appearance order, chords blocks only", () => {
   const song: Song = {
-    meta: { title: "t", tuning: "E Standard" as never, tags: [], archived: false, youtube: [] },
+    meta: { title: "t", tuning: parseTuning("standard"), tags: [], archived: false, youtube: [] },
     sections: [
       {
         title: "V",
