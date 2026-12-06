@@ -1,0 +1,159 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { parseSong, type ParseError, type Song } from "@songbook/format";
+import type { Db } from "./db";
+
+export type SongSummary = {
+  id: string;
+  version: number;
+  title: string;
+  artist?: string;
+  tuning: string;
+  tags: string[];
+  archived: boolean;
+  duration?: number;
+};
+
+export class VersionConflictError extends Error {
+  constructor(
+    public id: string,
+    public currentVersion: number,
+  ) {
+    super(`Version conflict on ${id}: current version is ${currentVersion}`);
+    this.name = "VersionConflictError";
+  }
+}
+
+export class InvalidSongError extends Error {
+  constructor(public errors: ParseError[]) {
+    super(`Invalid song: ${errors.map((e) => `line ${e.line}: ${e.message}`).join("; ")}`);
+    this.name = "InvalidSongError";
+  }
+}
+
+function parseOrThrow(source: string): Song {
+  const r = parseSong(source);
+  if (!r.ok) throw new InvalidSongError(r.errors);
+  return r.song;
+}
+
+function writeAtomic(file: string, content: string) {
+  const tmp = `${file}.${crypto.randomUUID()}.tmp`;
+  try {
+    fs.writeFileSync(tmp, content);
+    fs.renameSync(tmp, file);
+  } catch (e) {
+    fs.rmSync(tmp, { force: true });
+    throw e;
+  }
+}
+
+export class SongStore {
+  constructor(
+    private dir: string,
+    private db: Db,
+  ) {
+    fs.mkdirSync(dir, { recursive: true });
+  }
+
+  private file(id: string) {
+    return path.join(this.dir, `${id}.song`);
+  }
+
+  private upsertIndex(id: string, version: number, song: Song) {
+    const m = song.meta;
+    this.db
+      .prepare(
+        `INSERT OR REPLACE INTO songs_index (id, version, title, artist, tuning, tags, archived, duration)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, version, m.title, m.artist ?? null, m.tuning.name, JSON.stringify(m.tags), m.archived ? 1 : 0, m.duration ?? null);
+  }
+
+  private currentVersion(id: string): number | undefined {
+    const row = this.db.prepare("SELECT version FROM songs_index WHERE id = ?").get(id) as
+      | { version: number }
+      | undefined;
+    return row?.version;
+  }
+
+  create(source: string, author: string): { id: string; version: number } {
+    const song = parseOrThrow(source);
+    const id = crypto.randomUUID();
+    this.db.transaction(() => {
+      writeAtomic(this.file(id), source);
+      this.db
+        .prepare("INSERT INTO revisions (id, version, author, at, source) VALUES (?, 1, ?, ?, ?)")
+        .run(id, author, new Date().toISOString(), source);
+      this.upsertIndex(id, 1, song);
+    })();
+    return { id, version: 1 };
+  }
+
+  save(id: string, source: string, baseVersion: number, author: string): { version: number } {
+    const song = parseOrThrow(source);
+    return this.db.transaction(() => {
+      const current = this.currentVersion(id);
+      if (current === undefined) throw new Error(`Song not found: ${id}`);
+      if (current !== baseVersion) throw new VersionConflictError(id, current);
+      const version = current + 1;
+      this.db
+        .prepare("INSERT INTO revisions (id, version, author, at, source) VALUES (?, ?, ?, ?, ?)")
+        .run(id, version, author, new Date().toISOString(), source);
+      this.upsertIndex(id, version, song);
+      writeAtomic(this.file(id), source);
+      return { version };
+    })();
+  }
+
+  get(id: string): { id: string; version: number; source: string } {
+    const version = this.currentVersion(id);
+    if (version === undefined) throw new Error(`Song not found: ${id}`);
+    return { id, version, source: fs.readFileSync(this.file(id), "utf8") };
+  }
+
+  list(): SongSummary[] {
+    const rows = this.db.prepare("SELECT * FROM songs_index ORDER BY title COLLATE NOCASE").all() as {
+      id: string;
+      version: number;
+      title: string;
+      artist: string | null;
+      tuning: string;
+      tags: string;
+      archived: number;
+      duration: number | null;
+    }[];
+    return rows.map((r) => ({
+      id: r.id,
+      version: r.version,
+      title: r.title,
+      ...(r.artist !== null && { artist: r.artist }),
+      tuning: r.tuning,
+      tags: JSON.parse(r.tags) as string[],
+      archived: r.archived === 1,
+      ...(r.duration !== null && { duration: r.duration }),
+    }));
+  }
+
+  revisions(id: string): { version: number; author: string; at: string }[] {
+    return this.db
+      .prepare("SELECT version, author, at FROM revisions WHERE id = ? ORDER BY version")
+      .all(id) as { version: number; author: string; at: string }[];
+  }
+
+  reindex(): void {
+    const maxVersion = this.db.prepare("SELECT MAX(version) AS v FROM revisions WHERE id = ?");
+    this.db.transaction(() => {
+      this.db.prepare("DELETE FROM songs_index").run();
+      for (const name of fs.readdirSync(this.dir)) {
+        if (!name.endsWith(".song")) continue;
+        const r = parseSong(fs.readFileSync(path.join(this.dir, name), "utf8"));
+        if (!r.ok) continue;
+        const id = name.slice(0, -".song".length);
+        const row = maxVersion.get(id) as { v: number | null };
+        this.upsertIndex(id, row.v ?? 1, r.song);
+      }
+    })();
+  }
+}

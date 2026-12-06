@@ -1,0 +1,85 @@
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { beforeEach, expect, test } from "vitest";
+import { openDb } from "../src/db";
+import { InvalidSongError, SongStore, VersionConflictError } from "../src/songStore";
+
+const src = (title: string, extra = "") => `---
+title: ${title}
+artist: Someone
+tuning: Drop D
+tags: [a]
+${extra}---
+
+## Verse
+[Am]Hello
+`;
+
+let dir: string;
+let db: ReturnType<typeof openDb>;
+let store: SongStore;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), "songs-"));
+  db = openDb(":memory:");
+  store = new SongStore(dir, db);
+});
+
+test("create then get returns source at version 1", () => {
+  const { id, version } = store.create(src("One"), "kelsin");
+  expect(version).toBe(1);
+  expect(store.get(id)).toEqual({ id, version: 1, source: src("One") });
+  expect(fs.existsSync(path.join(dir, `${id}.song`))).toBe(true);
+});
+
+test("save bumps version and lists both revisions", () => {
+  const { id } = store.create(src("One"), "a");
+  expect(store.save(id, src("Two"), 1, "b")).toEqual({ version: 2 });
+  expect(store.get(id).version).toBe(2);
+  const revs = store.revisions(id);
+  expect(revs.map((r) => [r.version, r.author])).toEqual([[1, "a"], [2, "b"]]);
+  expect(typeof revs[0]!.at).toBe("string");
+});
+
+test("stale save throws VersionConflictError and leaves the file untouched", () => {
+  const { id } = store.create(src("One"), "a");
+  store.save(id, src("Two"), 1, "a");
+  expect(() => store.save(id, src("Three"), 1, "b")).toThrow(VersionConflictError);
+  expect(fs.readFileSync(path.join(dir, `${id}.song`), "utf8")).toBe(src("Two"));
+  expect(store.revisions(id)).toHaveLength(2);
+});
+
+test("invalid source throws InvalidSongError with errors", () => {
+  const { id } = store.create(src("One"), "a");
+  try {
+    store.save(id, "no header", 1, "a");
+    expect.unreachable();
+  } catch (e) {
+    expect(e).toBeInstanceOf(InvalidSongError);
+    expect((e as InvalidSongError).errors.length).toBeGreaterThan(0);
+  }
+  expect(() => store.create("garbage", "a")).toThrow(InvalidSongError);
+  expect(store.get(id).source).toBe(src("One"));
+});
+
+test("reindex restores list from files, skipping unparseable ones", () => {
+  const { id } = store.create(src("One"), "a");
+  store.save(id, src("Two"), 1, "a");
+  fs.writeFileSync(path.join(dir, "bad.song"), "nope");
+  db.prepare("DELETE FROM songs_index").run();
+  expect(store.list()).toEqual([]);
+  store.reindex();
+  const list = store.list();
+  expect(list).toHaveLength(1);
+  expect(list[0]).toMatchObject({ id, version: 2, title: "Two", artist: "Someone", tuning: "drop-d", tags: ["a"], archived: false });
+});
+
+test("archived flag appears in list", () => {
+  store.create(src("Old", "archived: true\n"), "a");
+  expect(store.list()[0]!.archived).toBe(true);
+});
+
+test("get unknown id throws", () => {
+  expect(() => store.get("nope")).toThrow();
+});
