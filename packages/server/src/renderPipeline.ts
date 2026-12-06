@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { extractChords, type Song } from "@songbook/format";
+import { assertSafeId } from "./ids";
 import { renderBlock, renderChordDiagram, type RenderResult } from "./lilypond";
 
 export type SongRenders = {
@@ -50,7 +51,7 @@ export class RenderStore {
   }
 
   private file(id: string) {
-    return path.join(this.dir, "renders", `${id}.json`);
+    return path.join(this.dir, "renders", `${assertSafeId(id)}.json`);
   }
 
   write(id: string, renders: SongRenders): void {

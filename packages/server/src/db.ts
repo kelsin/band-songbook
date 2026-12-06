@@ -33,11 +33,15 @@ CREATE TABLE IF NOT EXISTS roles (
 );
 CREATE TABLE IF NOT EXISTS playlists (
   id TEXT PRIMARY KEY,
-  name TEXT NOT NULL
+  name TEXT NOT NULL,
+  song_ids TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS setlists (
   id TEXT PRIMARY KEY,
-  name TEXT NOT NULL
+  name TEXT NOT NULL,
+  date TEXT,
+  venue TEXT,
+  entries TEXT NOT NULL DEFAULT '[]'
 );
 CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
@@ -63,10 +67,22 @@ CREATE TABLE IF NOT EXISTS invites (
 );
 `;
 
+/** Additive migrations for databases created before these columns existed. */
+function addMissingColumns(db: Db, table: string, columns: Record<string, string>) {
+  const have = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[]).map((c) => c.name));
+  for (const [name, def] of Object.entries(columns)) {
+    if (!have.has(name)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${name} ${def}`);
+  }
+}
+
 export function openDb(path: string): Db {
   const db = new Database(path);
   db.pragma("journal_mode = WAL");
   db.exec(SCHEMA);
+  // playlists.song_ids: JSON array of song ids (order = play order).
+  // setlists.entries: JSON array of {songId, note?} (a song may repeat).
+  addMissingColumns(db, "playlists", { song_ids: "TEXT NOT NULL DEFAULT '[]'" });
+  addMissingColumns(db, "setlists", { date: "TEXT", venue: "TEXT", entries: "TEXT NOT NULL DEFAULT '[]'" });
   db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('schema_version', ?)").run(
     String(SCHEMA_VERSION),
   );

@@ -3,6 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseSong, type ParseError, type Song } from "@songbook/format";
 import type { Db } from "./db";
+import { assertSafeId } from "./ids";
 
 export type SongSummary = {
   id: string;
@@ -22,6 +23,13 @@ export class VersionConflictError extends Error {
   ) {
     super(`Version conflict on ${id}: current version is ${currentVersion}`);
     this.name = "VersionConflictError";
+  }
+}
+
+export class SongNotFoundError extends Error {
+  constructor(public id: string) {
+    super(`Song not found: ${id}`);
+    this.name = "SongNotFoundError";
   }
 }
 
@@ -59,7 +67,7 @@ export class SongStore {
   }
 
   private file(id: string) {
-    return path.join(this.dir, `${id}.song`);
+    return path.join(this.dir, `${assertSafeId(id)}.song`);
   }
 
   private upsertIndex(id: string, version: number, song: Song) {
@@ -102,10 +110,11 @@ export class SongStore {
   }
 
   save(id: string, source: string, baseVersion: number, author: string): { version: number } {
+    assertSafeId(id);
     const song = parseOrThrow(source);
     const result = this.db.transaction(() => {
       const current = this.currentVersion(id);
-      if (current === undefined) throw new Error(`Song not found: ${id}`);
+      if (current === undefined) throw new SongNotFoundError(id);
       if (current !== baseVersion) throw new VersionConflictError(id, current);
       const version = current + 1;
       this.db
@@ -120,8 +129,9 @@ export class SongStore {
   }
 
   get(id: string): { id: string; version: number; source: string } {
+    assertSafeId(id);
     const version = this.currentVersion(id);
-    if (version === undefined) throw new Error(`Song not found: ${id}`);
+    if (version === undefined) throw new SongNotFoundError(id);
     return { id, version, source: fs.readFileSync(this.file(id), "utf8") };
   }
 
