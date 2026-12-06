@@ -5,7 +5,7 @@
   import { openLibrary } from "../db";
   import { listSongs, type SongSummary, tuningLabel } from "../library";
   import { addView, builtInViews, listSavedViews, removeView, type SmartView } from "../smartViews";
-  import { afterMutation, cacheVersion, failureText } from "../syncState";
+  import { afterMutation, cacheVersion, mutationNotice } from "../syncState";
 
   let records = $state<Awaited<ReturnType<typeof loadAll>>>([]);
   let query = $state("");
@@ -67,8 +67,7 @@
 
   async function archive(s: SongSummary) {
     message = "";
-    const r = await afterMutation(await api.archive(s.id, !s.archived));
-    if (!r.ok) message = failureText[r.reason];
+    message = mutationNotice(await afterMutation(await api.archive(s.id, !s.archived)));
   }
 
   const offline = $derived(typeof navigator !== "undefined" && navigator.onLine === false);

@@ -1,10 +1,12 @@
 // @vitest-environment jsdom
-import { render, screen, waitFor } from "@testing-library/svelte";
+import { fireEvent, render, screen, waitFor } from "@testing-library/svelte";
 import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { api } from "../src/lib/api";
 import { type Me, openLibrary, type SongRecord } from "../src/lib/db";
 import { listSongs } from "../src/lib/library";
 import { addView, builtInViews, listSavedViews, removeView } from "../src/lib/smartViews";
+import LibraryList from "../src/lib/components/LibraryList.svelte";
+import { afterMutation, staleText } from "../src/lib/syncState";
 import AdminPage from "../src/routes/admin/+page.svelte";
 import PlaylistView from "../src/lib/components/PlaylistView.svelte";
 
@@ -61,6 +63,41 @@ describe("smart views storage", () => {
   });
 });
 
+describe("saved view validation", () => {
+  beforeEach(() => localStorage.clear());
+  const good = { name: "ok", filter: { all: [{ field: "tag", op: "is", value: "learning" }] } };
+  test("invalid views are dropped individually; listSongs never throws", () => {
+    localStorage.setItem(
+      "songbook.smartViews",
+      JSON.stringify([
+        good,
+        null,
+        { name: "x", filter: { all: [null] } },
+        { name: "y", filter: { all: [{ field: "bogus", op: "is", value: "x" }] } },
+        { name: "z", filter: { all: [{ field: "tag", op: "is" }] } },
+      ]),
+    );
+    expect(listSavedViews()).toEqual([good]);
+    const bad = { all: [null, { field: "tag" }] } as never;
+    expect(() => listSongs(records, { view: bad })).not.toThrow();
+    expect(listSongs(records, { view: bad })).toEqual([]);
+  });
+});
+
+describe("afterMutation", () => {
+  const ok = { ok: true, data: {} } as const;
+  test("synced reflects the follow-up sync", async () => {
+    expect((await afterMutation(ok, async () => ({ ok: false, reason: "offline" }))).synced).toBe(false);
+    expect((await afterMutation(ok, async () => ({ ok: true, revision: 1 }))).synced).toBe(true);
+  });
+  test("failed mutation does not sync", async () => {
+    const sync = vi.fn();
+    const r = await afterMutation({ ok: false, reason: "offline" }, sync);
+    expect(sync).not.toHaveBeenCalled();
+    expect(r.synced).toBe(false);
+  });
+});
+
 describe("api", () => {
   const status = (code: number) => vi.fn(async () => new Response("{}", { status: code })) as unknown as typeof fetch;
   test("maps statuses", async () => {
@@ -103,6 +140,20 @@ describe("components", () => {
     render(AdminPage);
     await screen.findByText("Admins only");
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  test("archive shows a notice when the follow-up sync fails", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) =>
+        url.includes("/archived") ? new Response('{"version":2}') : new Response("{}", { status: 500 }),
+      ),
+    );
+    await seed({ id: "u", name: "U", isAdmin: false, roles: [] });
+    render(LibraryList);
+    const buttons = await screen.findAllByRole("button", { name: "Archive" });
+    await fireEvent.click(buttons[0]!);
+    await screen.findByText(staleText);
   });
 
   test("playlist with an unknown song id shows (song not synced)", async () => {

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api } from "../api";
   import { openLibrary, type Playlist } from "../db";
-  import { afterMutation, cacheVersion, failureText } from "../syncState";
+  import { afterMutation, cacheVersion, mutationNotice } from "../syncState";
 
   let playlists = $state<Playlist[]>([]);
   let newName = $state("");
@@ -19,17 +19,18 @@
     }),
   );
 
-  async function run<T>(p: Promise<import("../api").ApiResult<T>>) {
+  /** Returns whether the server accepted the change. */
+  async function run<T>(p: Promise<import("../api").ApiResult<T>>): Promise<boolean> {
     message = "";
     const r = await afterMutation(await p);
-    if (!r.ok) message = failureText[r.reason];
+    message = mutationNotice(r);
+    return r.result.ok;
   }
 
   async function create() {
     const name = newName.trim();
     if (!name) return;
-    await run(api.createPlaylist(name));
-    newName = "";
+    if (await run(api.createPlaylist(name))) newName = "";
   }
 
   async function rename(p: Playlist) {

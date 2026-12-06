@@ -3,7 +3,7 @@
   import { api } from "../api";
   import { openLibrary, type Playlist } from "../db";
   import { listSongs, type SongSummary } from "../library";
-  import { afterMutation, cacheVersion, failureText } from "../syncState";
+  import { afterMutation, cacheVersion, mutationNotice } from "../syncState";
 
   let { id }: { id: string } = $props();
 
@@ -32,8 +32,7 @@
   async function save(songIds: string[]) {
     if (!playlist) return;
     message = "";
-    const r = await afterMutation(await api.savePlaylist(playlist.id, playlist.name, songIds));
-    if (!r.ok) message = failureText[r.reason];
+    message = mutationNotice(await afterMutation(await api.savePlaylist(playlist.id, playlist.name, songIds)));
   }
 
   function move(i: number, d: number) {

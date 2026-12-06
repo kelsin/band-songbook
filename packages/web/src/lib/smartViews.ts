@@ -14,11 +14,22 @@ function store(): Storage | null {
   }
 }
 
-const isView = (v: unknown): v is SmartView =>
-  typeof v === "object" &&
-  v !== null &&
-  typeof (v as SmartView).name === "string" &&
-  Array.isArray((v as SmartView).filter?.all);
+const FIELDS = ["tuning", "tag", "archived", "title", "artist"];
+
+function isPredicate(p: unknown): boolean {
+  if (typeof p !== "object" || p === null) return false;
+  const { field, op, value } = p as Record<string, unknown>;
+  if (typeof field !== "string" || !FIELDS.includes(field)) return false;
+  if (op !== "is" && op !== "not") return false;
+  return field === "archived" ? typeof value === "boolean" : typeof value === "string";
+}
+
+const isView = (v: unknown): v is SmartView => {
+  if (typeof v !== "object" || v === null) return false;
+  const { name, filter } = v as Record<string, unknown>;
+  const all = (filter as { all?: unknown } | null | undefined)?.all;
+  return typeof name === "string" && Array.isArray(all) && all.every(isPredicate);
+};
 
 export function listSavedViews(): SmartView[] {
   try {

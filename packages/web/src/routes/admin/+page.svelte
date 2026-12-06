@@ -51,7 +51,13 @@
     else message = failureText[r.reason];
   }
 
-  const copy = () => navigator.clipboard?.writeText(invite);
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(invite);
+    } catch {
+      message = "Couldn't copy — select the link and copy manually";
+    }
+  }
 </script>
 
 <main>

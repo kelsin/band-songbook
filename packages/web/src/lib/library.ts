@@ -39,6 +39,15 @@ function parseRecord(r: SongRecord): Parsed | null {
   };
 }
 
+/** A malformed filter matches nothing rather than throwing. */
+function safeMatch(meta: SongMeta, view: SmartFilter): boolean {
+  try {
+    return matchesFilter(meta, view);
+  } catch {
+    return false;
+  }
+}
+
 export function listSongs(records: SongRecord[], opts: ListOptions = {}): SongSummary[] {
   const q = (opts.query ?? "").trim().toLowerCase();
   const ids = opts.playlist ? new Set(opts.playlist) : null;
@@ -49,7 +58,7 @@ export function listSongs(records: SongRecord[], opts: ListOptions = {}): SongSu
     if (!p) continue;
     const s = p.summary;
     if (!opts.showArchived && s.archived) continue;
-    if (opts.view && !matchesFilter(p.meta, opts.view)) continue;
+    if (opts.view && !safeMatch(p.meta, opts.view)) continue;
     if (q && ![s.title, s.artist ?? "", ...s.tags].some((f) => f.toLowerCase().includes(q))) continue;
     out.push(s);
   }

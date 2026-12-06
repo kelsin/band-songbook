@@ -31,10 +31,21 @@ export async function runSync(mode: "now" | "ifStale" = "now"): Promise<SyncResu
   }
 }
 
+export const staleText = "Saved on the server, but couldn't refresh this device — tap Sync now.";
+
 /** After a successful server mutation, pull the change into the local cache. */
-export async function afterMutation<T>(result: ApiResult<T>): Promise<ApiResult<T>> {
-  if (result.ok) await runSync("now");
-  return result;
+export async function afterMutation<T>(
+  result: ApiResult<T>,
+  sync: () => Promise<SyncResult> = () => runSync("now"),
+): Promise<{ result: ApiResult<T>; synced: boolean }> {
+  if (!result.ok) return { result, synced: false };
+  return { result, synced: (await sync()).ok };
+}
+
+/** Message to show for a finished mutation, or "" when all is well. */
+export function mutationNotice(r: { result: ApiResult<unknown>; synced: boolean }): string {
+  if (!r.result.ok) return failureText[r.result.reason];
+  return r.synced ? "" : staleText;
 }
 
 export const failureText = {
