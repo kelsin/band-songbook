@@ -23,8 +23,11 @@ export type AppDeps = {
   auth: AuthConfig;
 };
 
-export function buildApp(deps: AppDeps): FastifyInstance {
-  const app = Fastify({ ajv: { customOptions: { coerceTypes: false } } });
+export function buildApp(deps: AppDeps, options: { logLevel?: string } = {}): FastifyInstance {
+  const app = Fastify({
+    ajv: { customOptions: { coerceTypes: false } },
+    logger: options.logLevel ? { level: options.logLevel } : false,
+  });
 
   app.setErrorHandler((err: Error, request, reply) => {
     if (err instanceof UnsafeIdError) return reply.code(400).send({ error: "invalid id" });

@@ -245,6 +245,11 @@ function prlimitPath(): string | null {
   return process.platform === "linux" && fs.existsSync(p) ? p : null;
 }
 
+/** Whether LILYPOND_REQUIRE_LIMITS=1 is set and which prlimit (if any) renders will run under. */
+export function lilypondLimits(): { required: boolean; prlimit: string | null } {
+  return { required: process.env.LILYPOND_REQUIRE_LIMITS === "1", prlimit: prlimitPath() };
+}
+
 function runLilyPond(ly: string, suffixes: (string | null)[], failOnWarning = false): Promise<RunResult> {
   // LILYPOND_REQUIRE_LIMITS=1 (production) fails closed when memory limits are unavailable.
   if (process.env.LILYPOND_REQUIRE_LIMITS === "1" && !prlimitPath()) {

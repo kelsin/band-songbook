@@ -1,1 +1,36 @@
-export {};
+// Server entry: reads the environment, reindexes songs and backfills missing renders
+// (createDeps), serves the API and the built PWA, and listens on 0.0.0.0:3000.
+import { buildApp, createDeps } from "./app";
+import { loadEnv } from "./config";
+import { lilypondLimits } from "./lilypond";
+import { openIdProvider } from "./oidc";
+import { registerStatic } from "./static";
+
+const env = loadEnv();
+
+const limits = lilypondLimits();
+if (limits.required && !limits.prlimit) {
+  // Renders would all fail closed; refuse to start rather than serve a broken library.
+  throw new Error("LILYPOND_REQUIRE_LIMITS=1 but prlimit is unavailable (Linux with util-linux required)");
+}
+console.log(
+  limits.prlimit
+    ? `LilyPond resource limits: enforced via ${limits.prlimit}${limits.required ? " (required)" : ""}`
+    : "LilyPond resource limits: NOT available (development only; set LILYPOND_REQUIRE_LIMITS=1 in production)",
+);
+
+const deps = createDeps({ dataDir: env.dataDir, auth: { baseUrl: env.baseUrl, provider: openIdProvider(env.oidc) } });
+// Warnings and errors only (failed OIDC exchanges, unhandled errors), as JSON on stdout.
+const app = buildApp(deps, { logLevel: "warn" });
+registerStatic(app, env.webDir);
+
+void deps.backfilled.then(() => console.log("render backfill complete"));
+
+const shutdown = () => {
+  void app.close().then(() => process.exit(0));
+};
+process.on("SIGTERM", shutdown);
+process.on("SIGINT", shutdown);
+
+await app.listen({ host: "0.0.0.0", port: 3000 });
+console.log(`songbook listening on 0.0.0.0:3000 (data ${env.dataDir}, public URL ${env.baseUrl})`);
