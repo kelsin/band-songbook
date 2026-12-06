@@ -66,9 +66,13 @@ export function createDeps(config: Config): AppDeps & { backfilled: Promise<void
   store.reindex();
 
   for (const { id } of store.list()) {
-    if (renders.get(id) !== undefined) continue;
-    const parsed = parseSong(store.get(id).source);
-    if (parsed.ok) pipeline.onSaved(id, parsed.song);
+    try {
+      if (renders.get(id) !== undefined) continue;
+      const parsed = parseSong(store.get(id).source);
+      if (parsed.ok) pipeline.onSaved(id, parsed.song);
+    } catch (err) {
+      console.warn(`render backfill skipped ${id}: ${err instanceof Error ? err.message : String(err)}`);
+    }
   }
   return { store, renders, pipeline, users, db, auth: config.auth, backfilled: pipeline.idle() };
 }

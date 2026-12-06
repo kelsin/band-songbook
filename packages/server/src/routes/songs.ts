@@ -1,4 +1,4 @@
-import { parseSong, serializeSong } from "@songbook/format";
+import { parseSong, setArchived } from "@songbook/format";
 import type { FastifyInstance, FastifyReply } from "fastify";
 import { requireUser } from "../auth";
 import type { RenderStore } from "../renderPipeline";
@@ -79,10 +79,15 @@ export function registerSongRoutes(app: FastifyInstance, store: SongStore, rende
     async (request, reply) => {
       try {
         const current = store.get(request.params.id);
-        const parsed = parseSong(current.source);
+        let next: string;
+        try {
+          next = setArchived(current.source, request.body.archived);
+        } catch (e) {
+          throw new InvalidSongError([{ line: 1, message: (e as Error).message }]);
+        }
+        const parsed = parseSong(next);
         if (!parsed.ok) throw new InvalidSongError(parsed.errors);
-        parsed.song.meta.archived = request.body.archived;
-        return store.save(current.id, serializeSong(parsed.song), current.version, request.user!.id);
+        return store.save(current.id, next, current.version, request.user!.id);
       } catch (err) {
         return fail(reply, err);
       }

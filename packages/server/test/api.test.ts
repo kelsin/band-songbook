@@ -122,10 +122,22 @@ describe("library api", () => {
     const r = await put(`/api/songs/${id}/archived`, { archived: false });
     expect(r.json()).toEqual({ version: 3 });
     song = (await get(`/api/songs/${id}`)).json();
-    expect(song.source).not.toMatch(/archived/);
+    expect(song.source).toMatch(/archived: false/);
     expect((await get("/api/songs")).json().songs[0].archived).toBe(false);
     expect((await put(`/api/songs/${id}/archived`, { archived: "yes" })).statusCode).toBe(400);
     expect((await put("/api/songs/nope/archived", { archived: true })).statusCode).toBe(404);
+  });
+
+  test("archive keeps unmodelled header fields and comments", async () => {
+    const source = "---\ntitle: T\n# note\ncapo: 2\nkey: Em\ntuning: Standard\n---\n\n## Verse\n[Am]Hello\n";
+    const { id } = (await post("/api/songs", { source })).json();
+    await put(`/api/songs/${id}/archived`, { archived: true });
+    const got = (await get(`/api/songs/${id}`)).json().source as string;
+    expect(got).toContain("capo: 2");
+    expect(got).toContain("key: Em");
+    expect(got).toContain("# note");
+    await put(`/api/songs/${id}/archived`, { archived: false });
+    expect((await get(`/api/songs/${id}`)).json().source).toContain("capo: 2");
   });
 
   test("playlist order round-trips; unknown songs 422; delete", async () => {
@@ -252,6 +264,8 @@ describe("startup", () => {
     fs.writeFileSync(path.join(songs, "has-render.song"), src("Has"));
     fs.writeFileSync(path.join(songs, "needs-render.song"), src("Needs"));
     fs.writeFileSync(path.join(songs, "broken.song"), "not a song");
+    fs.writeFileSync(path.join(songs, "my song.song"), src("Space"));
+    fs.writeFileSync(path.join(songs, "a.b.song"), src("Dot"));
     new RenderStore(tmp).write("has-render", fakeRenders);
 
     const rendered: string[] = [];

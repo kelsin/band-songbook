@@ -3,7 +3,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { parseSong, type ParseError, type Song } from "@songbook/format";
 import type { Db } from "./db";
-import { assertSafeId } from "./ids";
+import { assertSafeId, UnsafeIdError } from "./ids";
 
 export type SongSummary = {
   id: string;
@@ -179,6 +179,13 @@ export class SongStore {
         const r = parseSong(source);
         if (!r.ok) continue;
         const id = name.slice(0, -".song".length);
+        try {
+          assertSafeId(id);
+        } catch (e) {
+          if (!(e instanceof UnsafeIdError)) throw e;
+          console.warn(`reindex: skipping ${JSON.stringify(name)}: file name is not a safe song id`);
+          continue;
+        }
         const row = latest.get(id) as { version: number; source: string } | undefined;
         let version = row?.version ?? 0;
         if (!row || row.source !== source) {
