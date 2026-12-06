@@ -17,6 +17,16 @@ if (!lilypondAvailable) {
   );
 }
 
+// 32 bars: 4-bar rest intro, an 8-bar verse played twice, a few 2-bar rests, chorus.
+const TYPICAL_SONG = `\\relative c' {
+  \\time 4/4 \\key g \\major
+  R1*4
+  \\repeat unfold 2 { g4 a b d | e2 d | c4 b a g | a1 | g4 a b d | e2 g | fis4 e d c | d1 }
+  R1*2
+  b4 c d e | d2 c | b4 a g a | b1 | c4 d e g | fis2 e | d4 c b a | g1 r1*2
+  \\bar "|."
+}`;
+
 /** Points LILYPOND_BIN at a shell script for the tests in the current describe block. */
 function useFakeLilypond(script: (dir: string) => string): { dir: () => string } {
   let dir = "";
@@ -123,6 +133,23 @@ describe("amplification limits", () => {
     const r = await renderBlock("guitar", src, standard);
     expect(r.ok).toBe(false);
     expect(fs.existsSync(ran())).toBe(false);
+  });
+
+  test.each([
+    ["3166 x R1*64 (multiplier sum)", "R1*64 ".repeat(3166)],
+    ["repeat 64 of 3000 x R1*64", `\\repeat unfold 64 { ${"R1*64 ".repeat(3000)}}`],
+    ["repeat 64 of R1*64 (expansion 4096 x 64)", `\\repeat unfold 64 { R1*64 }`],
+    ["5 x R1*64 (sum 320)", "R1*64 ".repeat(5)],
+    ["two repeat 8 with R1*64 (expansion 64 x 129)", `\\repeat unfold 8 { R1*64 R1*1 } \\repeat unfold 8 { R1*64 }`],
+  ])("rejects total expansion: %s", async (_name, src) => {
+    const r = await renderBlock("guitar", src, standard);
+    expect(r.ok).toBe(false);
+    expect(checkSource(src)).toMatch(/at most (256|2048)/);
+    expect(fs.existsSync(ran())).toBe(false);
+  });
+
+  test("a typical song is within budget", () => {
+    expect(checkSource(TYPICAL_SONG)).toBeNull();
   });
 
   test.each([
@@ -291,6 +318,10 @@ describe.skipIf(!lilypondAvailable)("lilypond rendering", () => {
     expect(checkSource(src)).toBeNull();
     const r = await renderBlock("guitar", src, standard);
     expect(r).toMatchObject({ ok: true });
+  });
+
+  test("a typical song renders", async () => {
+    expect(await renderBlock("guitar", TYPICAL_SONG, standard)).toMatchObject({ ok: true });
   });
 
   test("chord diagram for Am", async () => {

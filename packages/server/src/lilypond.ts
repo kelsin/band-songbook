@@ -8,7 +8,9 @@
 // then runs with no shell, a scrubbed env, a fresh temp dir, a 20 s process-group kill,
 // capped stdout/stderr and SVG sizes, at most LILYPOND_CONCURRENCY runs at once, and on
 // Linux `prlimit` memory/file-size limits. Elsewhere there is no memory cap, so production
-// sets LILYPOND_REQUIRE_LIMITS=1 to refuse to render without one.
+// sets LILYPOND_REQUIRE_LIMITS=1 (exactly "1"; any other value is ignored) to refuse to
+// render without one. The syntax budgets below only bound worst-case expansion; only
+// prlimit (or a container) actually bounds memory.
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -24,7 +26,24 @@ const EXIT_GRACE_MS = 1_000;
 const MAX_SVG_BYTES = 5 * 1024 * 1024;
 const MAX_LOG_BYTES = 64 * 1024;
 const MAX_ERROR_CHARS = 300;
+
+// Input and amplification budget for checkSource. LilyPond memory grows with the expanded
+// music length, so every construct that multiplies length is bounded by counting, not by
+// tracking structure (structure tracking was bypassed via \alternative).
 const MAX_SOURCE_CHARS = 20_000;
+/** At most this many `\repeat`s per source. */
+const MAX_REPEATS = 4;
+/** Cap on each repeat count / multiplier number, and on the sum and the product of all
+ *  repeat counts (the product bounds any nesting). */
+const MAX_FACTOR = 64;
+/** Cap on the sum of all duration multipliers (`*N/M` counts ceil(N/M), at least 1). */
+const MAX_MULTIPLIER_SUM = 256;
+/** Cap on (repeat product) x (multiplier sum, at least 1). 2048 rather than 4096 so the
+ *  64 x 64 case (`\repeat unfold 64 { R1*64 }`, exactly 4096) is rejected. */
+const MAX_EXPANSION = 2048;
+// Also: multipliers cannot be chained, and `\tuplet n/d` / `\times n/d` may only shrink
+// durations (scale <= 1), so nesting them cannot lengthen the music.
+
 const DEFAULT_PRLIMIT = "/usr/bin/prlimit";
 const PRLIMIT_ARGS = ["--as=1073741824", "--fsize=10485760", "--core=0"];
 const PITCH = /^[A-G][#b]?-?\d$/;
@@ -47,16 +66,6 @@ const COMMANDS = new Set(
     .split(" "),
 );
 
-// Amplification budget. LilyPond memory grows with the expanded music length, so every
-// construct that multiplies length is bounded by counting, not by tracking structure
-// (structure tracking was bypassed via \alternative):
-// - at most MAX_REPEATS `\repeat`s per source, and the sum and the product of their
-//   counts are each at most MAX_FACTOR (product bounds any nesting);
-// - duration multipliers `*N` / `*N/M` need N, M <= MAX_FACTOR and cannot be chained;
-// - `\tuplet n/d` and `\times n/d` may only shrink durations (scale <= 1), so nesting
-//   them cannot lengthen the music.
-const MAX_REPEATS = 4;
-const MAX_FACTOR = 64;
 const WS = "[ \\t\\n]*";
 const REPEAT = new RegExp(`^\\\\repeat[ \\t\\n]+[a-z]+[ \\t\\n]+(\\d+)`);
 const TUPLET = new RegExp(`^\\\\(tuplet|times)${WS}(\\d+)${WS}/${WS}(\\d+)`);
@@ -80,6 +89,7 @@ export function checkSource(src: string): string | null {
   let repeats = 0;
   let repeatSum = 0;
   let repeatProduct = 1;
+  let multiplierSum = 0;
   for (let i = 0; i < src.length; i++) {
     const c = src[i]!;
     if (c === '"') {
@@ -102,6 +112,10 @@ export function checkSource(src: string): string | null {
       const den = Number(m[2] ?? 1);
       if (Number(m[1]) > MAX_FACTOR || den > MAX_FACTOR || den < 1) {
         return `Duration multipliers must be at most ${MAX_FACTOR}`;
+      }
+      multiplierSum += Math.max(1, Math.ceil(Number(m[1]) / den));
+      if (multiplierSum > MAX_MULTIPLIER_SUM) {
+        return `Duration multipliers must add up to at most ${MAX_MULTIPLIER_SUM}`;
       }
       i += m[0].length;
       if (new RegExp(`^${WS}\\*`).test(src.slice(i))) return "Chained duration multipliers are not allowed";
@@ -139,7 +153,11 @@ export function checkSource(src: string): string | null {
       }
     }
   }
-  return depth === 0 ? null : "Unbalanced braces";
+  if (depth !== 0) return "Unbalanced braces";
+  if (repeatProduct * Math.max(1, multiplierSum) > MAX_EXPANSION) {
+    return `Repeats times duration multipliers must be at most ${MAX_EXPANSION}`;
+  }
+  return null;
 }
 
 function lilyTuning(t: Tuning): string | null {
