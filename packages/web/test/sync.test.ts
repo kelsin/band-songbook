@@ -1,7 +1,8 @@
 import { IDBFactory } from "fake-indexeddb";
-import { beforeEach, describe, expect, test, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, test, vi } from "vitest";
 import { openLibrary, readStatus } from "../src/lib/db";
 import { syncIfStale, syncNow } from "../src/lib/sync";
+import { pollWhilePending } from "../src/lib/syncState";
 
 const song = (id: string, version = 1) => ({
   id,
@@ -140,6 +141,10 @@ describe("syncNow", () => {
   const malformed: [string, (p: ReturnType<typeof payload>) => unknown][] = [
     ["a song missing source", (p) => ({ ...p, songs: [{ ...p.songs[0], source: undefined }] })],
     ["a song whose renders lack blocks", (p) => ({ ...p, songs: [{ ...p.songs[0], renders: {} }] })],
+    [
+      "a song whose renders have a non-numeric forVersion",
+      (p) => ({ ...p, songs: [{ ...p.songs[0], renders: { ...p.songs[0]!.renders, forVersion: "1" } }] }),
+    ],
     ["a me missing isAdmin", (p) => ({ ...p, me: { id: "u1", name: "Alice", roles: [] } })],
     ["non-string roles", (p) => ({ ...p, roles: [1] })],
     ["errors entries without an errors array", (p) => ({ ...p, errors: [{ id: "x" }] })],
@@ -149,6 +154,16 @@ describe("syncNow", () => {
     const body = mutate(payload(6, ["c"]));
     expect(await syncNow(fetchReturning(() => json(body)))).toEqual({ ok: false, reason: "error" });
     expect(await songIds()).toEqual(["a", "b"]);
+  });
+
+  test("renders keep their forVersion; renders without one are still accepted", async () => {
+    const body = payload(7, ["a", "b"]);
+    body.songs[0] = { ...body.songs[0]!, renders: { ...body.songs[0]!.renders, forVersion: 1 } as never };
+    expect(await syncNow(fetchReturning(() => json(body)))).toEqual({ ok: true, revision: 7 });
+    const db = await openLibrary();
+    expect((await db.get("songs", "a"))?.renders?.forVersion).toBe(1);
+    expect((await db.get("songs", "b"))?.renders).toEqual({ blocks: {}, chords: {}, chordErrors: {} });
+    db.close();
   });
 
   test("a 500 returns error and leaves the cache intact", async () => {
@@ -216,5 +231,44 @@ describe("syncIfStale", () => {
     });
     const offline = vi.fn<typeof fetch>().mockRejectedValue(new TypeError("Failed to fetch"));
     expect(await syncIfStale(offline)).toEqual({ ok: false, reason: "offline" });
+  });
+});
+
+describe("pollWhilePending", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => vi.useRealTimers());
+
+  test("syncs every interval while pending, and not while nothing is pending", async () => {
+    let pending = true;
+    const sync = vi.fn(async () => {});
+    const stop = pollWhilePending(async () => pending, sync, { ms: 5000, max: 10 });
+    expect(sync).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sync).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sync).toHaveBeenCalledTimes(2);
+    pending = false;
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(sync).toHaveBeenCalledTimes(2);
+    pending = true; // e.g. someone else saved the song meanwhile
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sync).toHaveBeenCalledTimes(3);
+    stop();
+  });
+
+  test("is bounded, keeps going after a failed sync, and stops when told", async () => {
+    const sync = vi.fn(async () => {
+      throw new Error("offline");
+    });
+    pollWhilePending(async () => true, sync, { ms: 1000, max: 3 });
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(sync).toHaveBeenCalledTimes(3);
+
+    const sync2 = vi.fn(async () => {});
+    const stop = pollWhilePending(async () => true, sync2, { ms: 1000, max: 3 });
+    await vi.advanceTimersByTimeAsync(1000);
+    stop();
+    await vi.advanceTimersByTimeAsync(10000);
+    expect(sync2).toHaveBeenCalledTimes(1);
   });
 });

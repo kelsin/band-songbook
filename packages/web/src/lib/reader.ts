@@ -1,5 +1,5 @@
 import { type Block, extractChords, parseSong, visibleSections } from "@songbook/format";
-import type { RenderResult, SongRecord } from "./db";
+import type { RenderResult, SongRecord, SongRenders } from "./db";
 import type { ViewAs } from "./viewAs";
 
 export type ReaderBlock = {
@@ -35,13 +35,32 @@ function isHttp(url: string): boolean {
   }
 }
 
+/**
+ * The record's renders if they were made from its current version, else null:
+ * renders for an older version (or of unknown version) would show old notation.
+ */
+export function currentRenders(record: Pick<SongRecord, "version" | "renders">): SongRenders | null {
+  return record.renders?.forVersion === record.version ? record.renders : null;
+}
+
+/** Whether the server still owes renders for this version of the song. */
+export function hasPendingRenders(record: SongRecord): boolean {
+  const parsed = parseSong(record.source);
+  if (!parsed.ok) return false;
+  const renders = currentRenders(record);
+  if (!renders) return true;
+  return parsed.song.sections.some((section, si) =>
+    section.blocks.some((block, bi) => block.type === "ly" && !renders.blocks[`${si}:${bi}`]),
+  );
+}
+
 export function buildReaderModel(record: SongRecord, viewAs: ViewAs): ReaderModel {
   const parsed = parseSong(record.source);
   if (!parsed.ok) {
     return { parseError: parsed.errors.map((e) => `Line ${e.line}: ${e.message}`).join("\n") };
   }
   const { song } = parsed;
-  const renders = record.renders;
+  const renders = currentRenders(record);
   const sections = visibleSections(song, viewAs).map((section) => {
     // Render keys index the ORIGINAL sections; never use the filtered position.
     const si = song.sections.indexOf(section);

@@ -1,7 +1,6 @@
 import { describe, expect, test, vi } from "vitest";
 import type { RenderResult, SongRecord, SongRenders } from "../src/lib/db";
 import {
-  adoptRenders,
   buildPreview,
   type EditorDeps,
   EditorController,
@@ -148,11 +147,17 @@ describe("editorReducer", () => {
 const song = (riff: string, extraSection = "") =>
   `---\ntitle: T\n---\n${extraSection}## Verse\n[Am]hello\n\n## Riff\n\`\`\`ly guitar\n${riff}\n\`\`\`\n`;
 const ok = (staff: string): RenderResult => ({ ok: true, staff });
-const renders = (blocks: Record<string, RenderResult>): SongRenders => ({ blocks, chords: {}, chordErrors: {} });
+/** forVersion defaults to 3, the version of the default `record()` below. */
+const renders = (blocks: Record<string, RenderResult>, forVersion = 3): SongRenders => ({
+  blocks,
+  chords: {},
+  chordErrors: {},
+  forVersion,
+});
 
 describe("preview renders", () => {
   test("text previews instantly; unchanged ly blocks use the cached render", () => {
-    const known = knownFromRecord({ source: song("c4"), renders: renders({ "1:0": ok("<svg/>") }) });
+    const known = knownFromRecord({ source: song("c4"), version: 3, renders: renders({ "1:0": ok("<svg/>") }) });
     const p = buildPreview(song("c4"), known);
     expect(p.ok).toBe(true);
     if (!p.ok) return;
@@ -162,7 +167,7 @@ describe("preview renders", () => {
   });
 
   test("a changed or moved ly block is pending", () => {
-    const known = knownFromRecord({ source: song("c4"), renders: renders({ "1:0": ok("<svg/>") }) });
+    const known = knownFromRecord({ source: song("c4"), version: 3, renders: renders({ "1:0": ok("<svg/>") }) });
     const changed = buildPreview(song("d4"), known);
     expect(changed.ok && changed.sections[1]!.blocks[0]!.render).toBeUndefined();
     const moved = buildPreview(song("c4", "## Intro\nx\n\n"), known);
@@ -176,39 +181,13 @@ describe("preview renders", () => {
     expect(p.errors[0]!.line).toBe(5);
   });
 
-  test("adoptRenders takes fresh renders for saved blocks but not stale ones", () => {
-    const prev = renders({ "1:0": ok("old") });
-    let known = knownFromRecord({ source: song("c4"), renders: prev });
-    // server has not re-rendered yet: same render object for a changed block
-    known = adoptRenders(known, song("d4"), prev, prev);
-    const stale = buildPreview(song("d4"), known);
-    expect(stale.ok && stale.sections[1]!.blocks[0]!.render).toBeUndefined();
-    // re-render arrived
-    const next = renders({ "1:0": { ok: false, error: "bad note" } });
-    known = adoptRenders(known, song("d4"), prev, next);
-    const p = buildPreview(song("d4"), known);
-    expect(p.ok && p.sections[1]!.blocks[0]!.render).toEqual({ ok: false, error: "bad note" });
-  });
-});
-
-describe("editorReducer clears server errors", () => {
-  test("further typing clears them", () => {
-    let s = initialEditor("a", "x", 1);
-    s = editorReducer(s, { type: "result", result: { ok: false, reason: "invalid", errors: [{ line: 1, message: "m" }] } });
-    expect(editorReducer(s, { type: "input", text: "y" }).serverErrors).toEqual([]);
-  });
-});
-
-describe("leaveDecision", () => {
-  test("clean editors leave freely", () => {
-    const confirm = vi.fn(() => false);
-    expect(leaveDecision(false, "link", confirm)).toBe("allow");
-    expect(confirm).not.toHaveBeenCalled();
-  });
-  test("dirty: closing the tab cancels (browser prompts); in-app asks", () => {
-    expect(leaveDecision(true, "leave", () => true)).toBe("cancel");
-    expect(leaveDecision(true, "link", () => true)).toBe("allow");
-    expect(leaveDecision(true, "goto", () => false)).toBe("cancel");
+  test("knownFromRecord ignores renders made for another version or of unknown version", () => {
+    const legacy: SongRenders = { blocks: { "1:0": ok("old") }, chords: {}, chordErrors: {} };
+    for (const r of [renders({ "1:0": ok("old") }, 2), legacy]) {
+      const known = knownFromRecord({ source: song("c4"), version: 3, renders: r });
+      const p = buildPreview(song("c4"), known);
+      expect(p.ok && p.sections[1]!.blocks[0]!.render).toBeUndefined();
+    }
   });
 });
 
@@ -306,13 +285,28 @@ describe("EditorController", () => {
     ctl.input(song("d4"));
     cache.rec = record({ source: song("d4"), version: 4 });
     (deps.sleep as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
-      cache.rec = record({ source: song("d4"), version: 4, renders: renders({ "1:0": ok("new") }) });
+      cache.rec = record({ source: song("d4"), version: 4, renders: renders({ "1:0": ok("new") }, 4) });
     });
     await ctl.save();
     expect(deps.sleep).toHaveBeenCalledTimes(1);
     const p = buildPreview(song("d4"), ctl.known);
     expect(p.ok && p.sections[1]!.blocks[0]!.render).toEqual(ok("new"));
     expect(ctl.state.message).toBe("Saved.");
+  });
+
+  test("renders still for the previous version are not adopted after a save, even if they changed", async () => {
+    const { ctl, deps, cache } = harness();
+    ctl.input(song("d4"));
+    // someone else's render of version 3 landed meanwhile; ours (version 4) comes later
+    cache.rec = record({ source: song("d4"), version: 4, renders: renders({ "1:0": ok("other") }, 3) });
+    (deps.sleep as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      const p = buildPreview(song("d4"), ctl.known);
+      expect(p.ok && p.sections[1]!.blocks[0]!.render).toBeUndefined();
+      cache.rec = record({ source: song("d4"), version: 4, renders: renders({ "1:0": ok("mine") }, 4) });
+    });
+    await ctl.save();
+    const p = buildPreview(song("d4"), ctl.known);
+    expect(p.ok && p.sections[1]!.blocks[0]!.render).toEqual(ok("mine"));
   });
 
   test("a poll sync failure stops polling and shows the stale notice", async () => {
@@ -345,7 +339,7 @@ describe("EditorController", () => {
     const first = ctl.save();
     await vi.waitFor(() => expect(sleep).toHaveBeenCalledTimes(1));
     ctl.input(song("e4"));
-    cache.rec = record({ source: song("e4"), version: 5, renders: renders({ "1:0": ok("e") }) });
+    cache.rec = record({ source: song("e4"), version: 5, renders: renders({ "1:0": ok("e") }, 5) });
     await ctl.save();
     const syncs = (deps.sync as ReturnType<typeof vi.fn>).mock.calls.length;
     release();

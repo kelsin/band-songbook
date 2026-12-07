@@ -1,6 +1,6 @@
 import { type ParseError, parseSong, type Song } from "@songbook/format";
 import type { RenderResult, SongRecord, SongRenders } from "./db";
-import type { ReaderSection } from "./reader";
+import { currentRenders, type ReaderSection } from "./reader";
 import { failureText, staleText } from "./syncState";
 
 export type SaveResult =
@@ -169,30 +169,16 @@ function sigsOf(source: string): Record<string, string> {
   return parsed.ok ? lySigs(parsed.song) : {};
 }
 
-/** Renders from a cached/server record, assumed to match that record's source. */
-export function knownFromRecord(record: Pick<SongRecord, "source" | "renders">): KnownRenders {
-  return adoptRenders({}, record.source, null, record.renders, true);
-}
-
 /**
- * Fold renders fetched after saving `savedSource` into `known`. The server renders
- * asynchronously, so a render that is unchanged since `prev` may still belong to
- * the block that used to sit at that key; it is only taken when the block there
- * is the one it was already known to belong to.
+ * Renders from a cached/server record. Only renders made from the record's own
+ * version count: older (or unknown-version) ones may belong to other blocks.
  */
-export function adoptRenders(
-  known: KnownRenders,
-  savedSource: string,
-  prev: SongRenders | null,
-  next: SongRenders | null,
-  trusted = false,
-): KnownRenders {
-  const out = { ...known };
-  for (const [key, sig] of Object.entries(sigsOf(savedSource))) {
-    const render = next?.blocks[key];
-    if (!render) continue;
-    const fresh = trusted || JSON.stringify(render) !== JSON.stringify(prev?.blocks[key]);
-    if (fresh || out[key]?.sig === sig) out[key] = { sig, render };
+export function knownFromRecord(record: Pick<SongRecord, "source" | "version" | "renders">): KnownRenders {
+  const renders = currentRenders(record);
+  const out: KnownRenders = {};
+  for (const [key, sig] of Object.entries(sigsOf(record.source))) {
+    const render = renders?.blocks[key];
+    if (render) out[key] = { sig, render };
   }
   return out;
 }
@@ -250,7 +236,6 @@ const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 export class EditorController {
   state: EditorState;
   known: KnownRenders;
-  private lastRenders: SongRenders | null;
   private poll = 0;
   private destroyed = false;
 
@@ -261,7 +246,6 @@ export class EditorController {
   ) {
     this.state = initialEditor(init.id, init.source, init.version);
     this.known = knownFromRecord(init);
-    this.lastRenders = init.renders;
   }
 
   dispatch(a: EditorAction): void {
@@ -331,7 +315,6 @@ export class EditorController {
       if (!r.ok) return this.dispatch({ type: "result", result: r });
       this.poll++;
       this.known = knownFromRecord(r.record);
-      this.lastRenders = r.record.renders;
       this.dispatch({ type: "reloaded", text: r.record.source, version: r.record.version });
     } catch (e) {
       this.dispatch({ type: "failed", message: errText(e) });
@@ -353,8 +336,7 @@ export class EditorController {
       const rec = await this.deps.readCached(id);
       if (!live()) return;
       if (rec && rec.source === saved) {
-        this.known = adoptRenders(this.known, saved, this.lastRenders, rec.renders);
-        this.lastRenders = rec.renders;
+        this.known = { ...this.known, ...knownFromRecord(rec) };
         this.onChange();
       }
       if (!this.hasPending(saved)) return;

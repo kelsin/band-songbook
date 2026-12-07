@@ -4,7 +4,7 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, test } from "vitest";
 import Reader from "../src/lib/components/Reader.svelte";
 import type { SongRecord, SongRenders } from "../src/lib/db";
-import { buildReaderModel } from "../src/lib/reader";
+import { buildReaderModel, hasPendingRenders } from "../src/lib/reader";
 import { initViewAs, setViewAs, viewAs } from "../src/lib/viewAs";
 import { get } from "svelte/store";
 
@@ -43,6 +43,7 @@ const renders: SongRenders = {
   },
   chords: { Am: svg("am-diagram") },
   chordErrors: { G: "bad chord" },
+  forVersion: 1,
 };
 
 const record = (over: Partial<SongRecord> = {}): SongRecord => ({
@@ -117,6 +118,16 @@ describe("reader", () => {
     expect(screen.getAllByText("Rendering…").length).toBeGreaterThanOrEqual(2);
   });
 
+  test("renders made for another version, or of unknown version, show Rendering… instead of old notation", () => {
+    for (const r of [{ ...renders, forVersion: 0 }, { ...renders, forVersion: undefined }]) {
+      const { container, unmount } = render(Reader, { record: record({ version: 2, renders: r }), roles, mine: ["guitar2"] });
+      expect(screen.getAllByText("Rendering…").length).toBeGreaterThanOrEqual(2);
+      expect(container.innerHTML).not.toContain("guitar-staff");
+      expect(container.innerHTML).not.toContain("am-diagram");
+      unmount();
+    }
+  });
+
   test("ok:false render shows its error text", () => {
     const r: SongRenders = { ...renders, blocks: { "2:0": { ok: false, error: "LilyPond exploded" } } };
     render(Reader, { record: record({ renders: r }), roles, mine: ["guitar2"] });
@@ -145,6 +156,19 @@ describe("buildReaderModel", () => {
     if (!("sections" in m)) throw new Error("unexpected");
     expect(m.sections.map((s) => s.title)).toEqual(["Intro", "Riff", "Synth"]);
     expect(m.sections[1]!.blocks[0]!.key).toBe("2:0");
+  });
+});
+
+describe("hasPendingRenders", () => {
+  test("pending until renders for this version cover every ly block", () => {
+    expect(hasPendingRenders(record())).toBe(false);
+    expect(hasPendingRenders(record({ renders: null }))).toBe(true);
+    expect(hasPendingRenders(record({ version: 2 }))).toBe(true);
+    expect(hasPendingRenders(record({ renders: { ...renders, forVersion: undefined } }))).toBe(true);
+    expect(hasPendingRenders(record({ renders: { ...renders, blocks: { "2:0": renders.blocks["2:0"]! } } }))).toBe(true);
+  });
+  test("an unparseable song has nothing pending", () => {
+    expect(hasPendingRenders(record({ source: "nope", renders: null }))).toBe(false);
   });
 });
 

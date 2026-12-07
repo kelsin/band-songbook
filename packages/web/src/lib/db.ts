@@ -7,6 +7,8 @@ export type SongRenders = {
   blocks: Record<string, RenderResult>;
   chords: Record<string, string>;
   chordErrors: Record<string, string>;
+  /** Song version these were rendered from; absent in renders stored before it was recorded. */
+  forVersion?: number;
 };
 
 export type SongRecord = { id: string; version: number; source: string; renders: SongRenders | null };

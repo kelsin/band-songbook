@@ -36,7 +36,12 @@ const isSong = (s: Record<string, unknown>) =>
   hasId(s) &&
   typeof s.version === "number" &&
   typeof s.source === "string" &&
-  (s.renders === null || (isObject(s.renders) && isObject(s.renders.blocks) && isObject(s.renders.chords)));
+  (s.renders === null ||
+    (isObject(s.renders) &&
+      isObject(s.renders.blocks) &&
+      isObject(s.renders.chords) &&
+      // absent in renders stored before versions were recorded: treated as stale
+      (s.renders.forVersion === undefined || typeof s.renders.forVersion === "number")));
 
 const isMe = (m: unknown) =>
   isObject(m) &&

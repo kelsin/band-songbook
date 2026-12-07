@@ -55,3 +55,34 @@ export const failureText = {
   forbidden: "Not allowed.",
   error: "Something went wrong.",
 } as const;
+
+export const PENDING_POLL_MS = 5000;
+/** At most this many syncs per poller: a render that never arrives stops costing requests. */
+export const PENDING_POLL_MAX = 60;
+
+/**
+ * Every `ms`, if `pending()` (e.g. the open song still awaits its renders), run
+ * `sync`, at most `max` times. Failures are ignored. Returns a stop function.
+ */
+export function pollWhilePending(
+  pending: () => Promise<boolean>,
+  sync: () => Promise<unknown>,
+  { ms = PENDING_POLL_MS, max = PENDING_POLL_MAX } = {},
+): () => void {
+  let stopped = false;
+  let syncs = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const tick = async () => {
+    if (stopped) return;
+    if (await pending().catch(() => false)) {
+      syncs++;
+      await sync().catch(() => {});
+    }
+    if (!stopped && syncs < max) timer = setTimeout(() => void tick(), ms);
+  };
+  timer = setTimeout(() => void tick(), ms);
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+  };
+}
