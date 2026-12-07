@@ -1,16 +1,29 @@
 <script lang="ts">
+  import { page } from "$app/state";
   import { onMount } from "svelte";
   import { get } from "svelte/store";
   import FinishSignIn from "../lib/components/FinishSignIn.svelte";
   import { getMeta, openLibrary } from "../lib/db";
+  import { hasPendingRenders } from "../lib/reader";
   import { decideScreen, fetchMe, inviteCodeFromPath, rememberInviteCode } from "../lib/session";
-  import { cacheVersion, failureText, lastResult, refreshStatus, runSync, status, syncing } from "../lib/syncState";
+  import {
+    cacheVersion,
+    failureText,
+    lastResult,
+    pollWhilePending,
+    refreshStatus,
+    runSync,
+    status,
+    syncing,
+  } from "../lib/syncState";
 
   let { children } = $props();
   const LOGIN = "/auth/login";
   let isAdmin = $state(false);
   /** Set when signed in with OIDC but not yet a member: show the claim/invite screen. */
   let pendingName = $state<string | null>(null);
+  /** The start-up sign-in decision is made; background syncs may run. They never redirect. */
+  let started = $state(false);
 
   async function loadAdmin(): Promise<void> {
     const db = await openLibrary();
@@ -34,12 +47,45 @@
       return;
     }
     const r = await runSync("ifStale");
-    if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) location.assign(LOGIN);
+    if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) return location.assign(LOGIN);
+    started = true;
+  }
+
+  /** Pick up changes made elsewhere; failures (offline, signed out) only show the status line. */
+  function backgroundSync(): void {
+    if (started && !get(syncing)) void runSync("ifStale");
   }
 
   onMount(() => {
     void start();
-    return cacheVersion.subscribe(() => void loadAdmin());
+    const onVisible = () => document.visibilityState === "visible" && backgroundSync();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("online", backgroundSync);
+    const unsubscribe = cacheVersion.subscribe(() => void loadAdmin());
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("online", backgroundSync);
+      unsubscribe();
+    };
+  });
+
+  // While the open song still awaits renders for its current version, keep syncing (bounded).
+  $effect(() => {
+    const id = page.route.id === "/songs/[id]" ? page.params.id : undefined;
+    if (!started || !id) return;
+    return pollWhilePending(
+      async () => {
+        if (document.visibilityState !== "visible" || get(syncing)) return false;
+        const db = await openLibrary();
+        try {
+          const record = await db.get("songs", id);
+          return record !== undefined && hasPendingRenders(record);
+        } finally {
+          db.close();
+        }
+      },
+      () => runSync("ifStale"),
+    );
   });
 </script>
 
