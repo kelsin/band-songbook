@@ -6,7 +6,7 @@ Packages: `@songbook/format` (parser), `@songbook/server`, `@songbook/web`.
 
 ## Self-hosting
 
-One Docker image holds the Node server, the built PWA (served from the same origin) and LilyPond 2.24. It listens on port 3000 and keeps all data (song files, renders, SQLite database) in the `/data` volume.
+One Docker image holds the Node server, the built PWA (served from the same origin) and LilyPond 2.24. It runs as two containers from that image (the app and an isolated renderer, see Isolation). The app listens on port 3000 and keeps all data (song files, renders, SQLite database) in the `/data` volume.
 
 ```sh
 cp docker-compose.example.yml docker-compose.yml
@@ -32,8 +32,10 @@ On startup the server reindexes the song files in `/data/songs` and renders, in 
 | `SONGBOOK_OIDC_ISSUER` | yes | OIDC issuer URL (discovery is read from `<issuer>/.well-known/openid-configuration`). Must be https. |
 | `SONGBOOK_OIDC_CLIENT_ID` | yes | OIDC client id. |
 | `SONGBOOK_OIDC_CLIENT_SECRET` | yes | OIDC client secret. |
-| `LILYPOND_CONCURRENCY` | no | LilyPond renders run at once (default 2). |
-| `LILYPOND_REQUIRE_LIMITS` | set in image | `1` (exactly) makes LilyPond refuse to run without `prlimit` memory limits, and the server refuses to start if `prlimit` is missing. Keep it. |
+| `SONGBOOK_RENDERER_URL` | production | URL of the renderer service, e.g. `http://renderer:8081`. Set: renders go there and accept full LilyPond. Unset: renders run in-process in strict mode (development only). |
+| `SONGBOOK_RENDERER_TOKEN` | no | If set on the renderer, requests need `Authorization: Bearer <token>`; set the same value on the app. A convenience check only, not a security control: the network isolation is what protects the renderer. |
+| `LILYPOND_CONCURRENCY` | no | LilyPond renders run at once in strict mode (default 2). The renderer service always renders one at a time. |
+| `LILYPOND_REQUIRE_LIMITS` | set in image | `1` (exactly) makes LilyPond refuse to run without `prlimit` memory limits, and the process that renders (the renderer, or the app in strict mode) refuses to start if `prlimit` is missing. Keep it. |
 | `SONGBOOK_DATA_DIR` | set in image | `/data`. |
 | `SONGBOOK_WEB_DIR` | set in image | Built PWA, `/app/web`. |
 
@@ -47,14 +49,21 @@ GitHub and Discord are OAuth 2 only (no OIDC ID tokens), so they do not work dir
 
 ### Isolation
 
-LilyPond runs on text that any member can write. Besides the source allowlist, timeouts and `prlimit` memory/file-size limits in the server, run the container locked down, as `docker-compose.example.yml` does:
+LilyPond runs on text that any member can write, and full LilyPond can run Scheme and read files. There are two modes:
+
+- **Renderer mode (production).** Set `SONGBOOK_RENDERER_URL`. Renders go to a separate `renderer` container (same image, `node dist/renderer.mjs`, port 8081) that accepts full LilyPond: `\new`, `PianoStaff`, `<< >>`, `\set`, `\override`, `\markup`, lyrics, Scheme and `\include`. The renderer holds no secrets and none of the app's data (the image's `/data` volume is covered by an empty, non-executable tmpfs), and it sits on an `internal` Docker network with no route out; its only peer is the app. So a render cannot read the app's SQLite database, song files or session secret, or reach the internet. `docker-compose.example.yml` sets this up.
+- **Strict mode (development only).** With `SONGBOOK_RENDERER_URL` unset, the server renders in-process and only accepts plain music syntax (no Scheme, `\new`, `\set` or `\override`; allowlisted commands; size and repeat budgets). This is not a security boundary for a deployment: in one container, anything that got past it could read `/data` and the app's environment.
+
+Inside the renderer each render gets a scrubbed environment, a fresh temp directory, no shell, a 20 s process-group kill, `prlimit` memory and file-size limits and capped output. Renders run one at a time, and after each one the renderer kills every other process of its user, so a render cannot leave anything running that would affect the next one. The app sends one request at a time too. If the renderer is down or times out, the song keeps its previous render and is re-rendered at the next start. Run both containers locked down, as the compose file does:
 
 - non-root user (`node`, uid 1000; the image already runs as it),
-- `read_only: true` root filesystem, with `/data` as the only writable volume and a `noexec,nosuid,nodev` tmpfs on `/tmp` for LilyPond's scratch files,
+- `read_only: true` root filesystem, with `noexec,nosuid,nodev` tmpfs mounts for `/tmp` (LilyPond's scratch files) and, on the renderer, `/data` (the app keeps `/data` as its only writable volume),
 - `cap_drop: [ALL]` and `security_opt: [no-new-privileges:true]`,
-- `mem_limit` and `pids_limit`.
+- `mem_limit`, `cpus` and `pids_limit`.
 
-The container needs no network access beyond serving HTTP and reaching the OIDC provider (discovery, token and key endpoints). If your platform lets you restrict egress, allow only the provider.
+Residual risk: Scheme in a render can burn CPU and memory up to those limits for its 20 s, and can read the renderer container's own filesystem (LilyPond, the OS), but none of the app's data or secrets. A render can also slow other members' renders while it runs, because they queue behind it. Members are authenticated, which is why this is accepted. The end-to-end test checks the renderer's lack of secrets, executable volumes, outbound IP route and DNS, and that escaped processes are killed; it does not probe other egress paths, so keep the internal network as the control. The app container needs no network access beyond serving HTTP, reaching the renderer and reaching the OIDC provider; if your platform lets you restrict egress, allow only those.
+
+Source that declares its own staves (`\new` or `\context` with `Staff`, `PianoStaff`, `GrandStaff`, `StaffGroup`, `TabStaff`, `ChoirStaff`, `Lyrics` or `ChordNames`) is rendered as written, so it renders the staff only, with no tab, even for guitar and bass. Other contexts such as `\new Voice` inside ordinary music keep the usual staff and tab.
 
 The server sends `Content-Security-Policy: default-src 'self'; script-src 'self' 'sha256-…'; style-src 'self'; style-src-attr 'unsafe-inline'; frame-src 'none'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; base-uri 'self'; form-action 'self'` (the hash is SvelteKit's inline bootstrap script, computed at startup; style attributes are allowed because SvelteKit's route announcer uses one), plus `X-Content-Type-Options: nosniff` and `Referrer-Policy: same-origin`.
 
@@ -74,8 +83,8 @@ Back up the `/data` volume. Song files under `/data/songs` are the source of tru
 ```sh
 pnpm install
 pnpm test                                   # unit tests (LilyPond tests skip without LilyPond)
-packages/server/scripts/test-in-docker.sh   # LilyPond renderer tests in a Linux container
+packages/server/scripts/test-in-docker.sh   # LilyPond renderer tests (strict and renderer mode) in a Linux container
 pnpm e2e                                    # build the image, run it, Playwright smoke test
 ```
 
-`pnpm e2e` needs Docker and `openssl`; it starts a throwaway OIDC stub (`e2e/oidc-stub.mjs`) on port 9443 and the container on port 3000, and downloads Playwright's Chromium on first run.
+`pnpm e2e` needs Docker and `openssl`; it starts a renderer container on an internal network, then a throwaway OIDC stub (`e2e/oidc-stub.mjs`) on port 9443 and the container on port 3000, and downloads Playwright's Chromium on first run.

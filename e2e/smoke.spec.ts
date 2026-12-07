@@ -18,6 +18,11 @@ const SONG = [
   "\\relative c' { d4 e f g }",
   "```",
   "",
+  "## Keys",
+  "```ly piano",
+  "\\new PianoStaff << \\new Staff { c'4 } \\new Staff { \\clef bass c4 } >>",
+  "```",
+  "",
 ].join("\n");
 
 test("claim admin, create a song, read it offline, invite a member", async ({ page, context, browser }) => {
@@ -61,7 +66,9 @@ test("claim admin, create a song, read it offline, invite a member", async ({ pa
   await page.getByRole("link", { name: "View song" }).click();
 
   await expect(page.getByRole("heading", { name: TITLE })).toBeVisible();
-  const notation = page.locator(".svg svg");
+  const notation = page.locator(".svg svg").first(); // the guitar block
+  // The piano block (a full-LilyPond PianoStaff, rendered by the renderer service) shows up too.
+  await expect(page.locator(".svg svg")).toHaveCount(2);
   const staffButton = page.getByRole("button", { name: "Staff" });
   const tabButton = page.getByRole("button", { name: "Tab" });
   await expect(staffButton).toHaveAttribute("aria-pressed", "true");
