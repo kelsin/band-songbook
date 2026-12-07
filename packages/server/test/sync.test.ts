@@ -86,6 +86,14 @@ describe("sync", () => {
     expect(body.songs.filter((s: { renders: unknown }) => s.renders !== null)).toHaveLength(2);
   });
 
+  test("a malformed render file is sent as null renders, not passed through", async () => {
+    const { id } = await createSong();
+    await deps.pipeline.idle();
+    expect((await sync()).songs[0].renders).toEqual({ ...fakeRenders, forVersion: 1 });
+    fs.writeFileSync(path.join(tmp, "renders", `${id}.json`), "[]");
+    expect((await sync()).songs[0].renders).toBeNull();
+  });
+
   test("revision rises after save, playlist, setlist, role, role assignment and render write", async () => {
     let last = await revision();
     const rose = async () => {

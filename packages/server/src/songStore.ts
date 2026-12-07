@@ -61,7 +61,7 @@ export class SongStore {
   constructor(
     private dir: string,
     private db: Db,
-    private onSaved?: (id: string, song: Song) => void,
+    private onSaved?: (id: string, song: Song, version: number) => void,
   ) {
     fs.mkdirSync(dir, { recursive: true });
   }
@@ -87,9 +87,9 @@ export class SongStore {
     return row?.version;
   }
 
-  private notifySaved(id: string, song: Song) {
+  private notifySaved(id: string, song: Song, version: number) {
     try {
-      this.onSaved?.(id, song);
+      this.onSaved?.(id, song, version);
     } catch {
       // a failing hook must never affect the save
     }
@@ -106,7 +106,7 @@ export class SongStore {
       this.upsertIndex(id, 1, song);
       bumpRevision(this.db);
     })();
-    this.notifySaved(id, song);
+    this.notifySaved(id, song, 1);
     return { id, version: 1 };
   }
 
@@ -126,7 +126,7 @@ export class SongStore {
       bumpRevision(this.db);
       return { version };
     })();
-    this.notifySaved(id, song);
+    this.notifySaved(id, song, result.version);
     return result;
   }
 

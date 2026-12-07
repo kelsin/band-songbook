@@ -66,6 +66,25 @@ test("failing block and failing chord are recorded without failing the render", 
   expect(r.chordErrors).toEqual({ G: "no voicing" });
 });
 
+test("RenderStore.get treats a malformed or wrongly shaped file as missing", () => {
+  const rs = new RenderStore(dir);
+  const file = path.join(dir, "renders", "x.json");
+  for (const bad of ["{not json", "[]", "null", '"x"', '{"blocks":{},"chords":{}}', '{"blocks":[],"chords":{},"chordErrors":{}}', '{"blocks":{},"chords":{},"chordErrors":{},"forVersion":"1"}']) {
+    fs.writeFileSync(file, bad);
+    expect(rs.get("x"), bad).toBeUndefined();
+  }
+  // renders stored before versions were recorded are still readable (and treated as stale by callers)
+  fs.writeFileSync(file, '{"blocks":{},"chords":{},"chordErrors":{}}');
+  expect(rs.get("x")).toEqual({ blocks: {}, chords: {}, chordErrors: {} });
+});
+
+test("renderAndStore records the song version it rendered", async () => {
+  const rs = new RenderStore(dir);
+  const pipe = createRenderPipeline(rs);
+  await pipe.renderAndStore("id", song(), 7);
+  expect(rs.get("id")!.forVersion).toBe(7);
+});
+
 test("RenderStore round-trips and returns undefined when missing", () => {
   const rs = new RenderStore(dir);
   expect(rs.get("x")).toBeUndefined();
@@ -82,9 +101,11 @@ test("saving through SongStore with onSaved writes the renders file", async () =
   const { id, version } = store.create(source(), "a");
   await pipe.idle();
   expect(Object.keys(rs.get(id)!.chords).sort()).toEqual(["Am", "G"]);
+  expect(rs.get(id)!.forVersion).toBe(1);
   rc.mockClear();
   store.save(id, source("d'4"), version, "a");
   await pipe.idle();
+  expect(rs.get(id)!.forVersion).toBe(2);
   expect(rc).toHaveBeenCalled();
   expect(rb).toHaveBeenLastCalledWith("guitar", "d'4", expect.anything());
 });
@@ -108,12 +129,12 @@ test("an older in-flight render never overwrites a newer one", async () => {
   let n = 0;
   const pipe = createRenderPipeline(rs, { renderSong: (() => fake(n++ === 0 ? "old" : "new")()) as never });
   const s = song();
-  const a = pipe.renderAndStore("id", s);
-  const b = pipe.renderAndStore("id", s);
+  const a = pipe.renderAndStore("id", s, 1);
+  const b = pipe.renderAndStore("id", s, 2);
   gates[1]!(); // newer finishes first
   await b;
   gates[0]!(); // older finishes later
   await a;
   await pipe.idle();
-  expect(rs.get("id")!.chords).toEqual({ new: "new" });
+  expect(rs.get("id")).toMatchObject({ chords: { new: "new" }, forVersion: 2 });
 });

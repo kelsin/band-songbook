@@ -12,7 +12,22 @@ export type SongRenders = {
   chords: Record<string, string>;
   /** chord name -> error, for chords that could not be drawn */
   chordErrors: Record<string, string>;
+  /** Song version these renders were made from; absent in renders stored before it was recorded. */
+  forVersion?: number;
 };
+
+const isRecord = (x: unknown): x is Record<string, unknown> =>
+  typeof x === "object" && x !== null && !Array.isArray(x);
+
+function isSongRenders(x: unknown): x is SongRenders {
+  return (
+    isRecord(x) &&
+    isRecord(x.blocks) &&
+    isRecord(x.chords) &&
+    isRecord(x.chordErrors) &&
+    (x.forVersion === undefined || typeof x.forVersion === "number")
+  );
+}
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 
@@ -70,12 +85,20 @@ export class RenderStore {
     this.onWritten?.(id);
   }
 
+  /** undefined when there is no stored render, or the file is not valid renders JSON. */
   get(id: string): SongRenders | undefined {
+    let text: string;
     try {
-      return JSON.parse(fs.readFileSync(this.file(id), "utf8")) as SongRenders;
+      text = fs.readFileSync(this.file(id), "utf8");
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined;
       throw e;
+    }
+    try {
+      const parsed: unknown = JSON.parse(text);
+      return isSongRenders(parsed) ? parsed : undefined;
+    } catch {
+      return undefined;
     }
   }
 }
@@ -89,14 +112,14 @@ export function createRenderPipeline(
   const pending = new Set<Promise<void>>();
   let counter = 0;
 
-  /** Renders and stores; an older render never overwrites a newer one's file. */
-  function renderAndStore(id: string, song: Song): Promise<void> {
+  /** Renders version `version` of a song and stores it; an older render never overwrites a newer one's file. */
+  function renderAndStore(id: string, song: Song, version: number): Promise<void> {
     const mine = ++counter;
     seq.set(id, mine);
     const p = (async () => {
       const result = await render(song);
       if (seq.get(id) === mine) {
-        renders.write(id, result);
+        renders.write(id, { ...result, forVersion: version });
         seq.delete(id);
       }
     })();
@@ -107,8 +130,8 @@ export function createRenderPipeline(
   }
 
   /** Safe for use as SongStore's onSaved hook: never throws or rejects. */
-  function onSaved(id: string, song: Song): void {
-    renderAndStore(id, song).catch(() => {});
+  function onSaved(id: string, song: Song, version: number): void {
+    renderAndStore(id, song, version).catch(() => {});
   }
 
   async function idle(): Promise<void> {

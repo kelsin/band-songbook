@@ -59,8 +59,10 @@ export type Config = {
 
 /**
  * Opens the database and stores, reindexes songs from disk, and starts a
- * background backfill rendering every song that has no stored render.
- * `backfilled` resolves once those renders have settled.
+ * background backfill rendering every song whose stored render is missing,
+ * unreadable, or not for its current version (e.g. the file changed on disk,
+ * or the render predates version tracking). `backfilled` resolves once those
+ * renders have settled.
  */
 export function createDeps(config: Config): AppDeps & { backfilled: Promise<void> } {
   const db = openDb(config.dbPath ?? path.join(config.dataDir, "songbook.db"));
@@ -72,9 +74,10 @@ export function createDeps(config: Config): AppDeps & { backfilled: Promise<void
 
   for (const { id } of store.list()) {
     try {
-      if (renders.get(id) !== undefined) continue;
-      const parsed = parseSong(store.get(id).source);
-      if (parsed.ok) pipeline.onSaved(id, parsed.song);
+      const current = store.get(id);
+      if (renders.get(id)?.forVersion === current.version) continue;
+      const parsed = parseSong(current.source);
+      if (parsed.ok) pipeline.onSaved(id, parsed.song, current.version);
     } catch (err) {
       console.warn(`render backfill skipped ${id}: ${err instanceof Error ? err.message : String(err)}`);
     }

@@ -258,15 +258,18 @@ describe("safe ids", () => {
 });
 
 describe("startup", () => {
-  test("reindexes and backfills renders only for songs without one", async () => {
+  test("reindexes and renders songs whose stored render is missing, unreadable, or for another version", async () => {
     const songs = path.join(tmp, "songs");
     fs.mkdirSync(songs, { recursive: true });
-    fs.writeFileSync(path.join(songs, "has-render.song"), src("Has"));
-    fs.writeFileSync(path.join(songs, "needs-render.song"), src("Needs"));
+    for (const id of ["current", "needs-render", "legacy", "stale", "corrupt"]) fs.writeFileSync(path.join(songs, `${id}.song`), src(id));
     fs.writeFileSync(path.join(songs, "broken.song"), "not a song");
     fs.writeFileSync(path.join(songs, "my song.song"), src("Space"));
     fs.writeFileSync(path.join(songs, "a.b.song"), src("Dot"));
-    new RenderStore(tmp).write("has-render", fakeRenders);
+    const rs = new RenderStore(tmp);
+    rs.write("current", { ...fakeRenders, forVersion: 1 });
+    rs.write("legacy", fakeRenders); // stored before versions were recorded
+    rs.write("stale", { ...fakeRenders, forVersion: 5 }); // e.g. the file was edited on disk since
+    fs.writeFileSync(path.join(tmp, "renders", "corrupt.json"), "{nope");
 
     const rendered: string[] = [];
     const deps = createDeps({
@@ -278,9 +281,10 @@ describe("startup", () => {
       },
     });
     await deps.backfilled;
-    expect(deps.store.list().map((s) => s.id).sort()).toEqual(["has-render", "needs-render"]);
-    expect(rendered).toEqual(["Needs"]);
-    expect(deps.renders.get("needs-render")).toEqual(fakeRenders);
+    expect(deps.store.list().map((s) => s.id).sort()).toEqual(["corrupt", "current", "legacy", "needs-render", "stale"]);
+    expect(rendered.sort()).toEqual(["corrupt", "legacy", "needs-render", "stale"]);
+    expect(deps.renders.get("needs-render")).toEqual({ ...fakeRenders, forVersion: 1 });
+    expect(deps.renders.get("stale")!.forVersion).toBe(1);
     deps.db.close();
   });
 });
