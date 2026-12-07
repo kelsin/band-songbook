@@ -138,3 +138,33 @@ test("an older in-flight render never overwrites a newer one", async () => {
   await pipe.idle();
   expect(rs.get("id")).toMatchObject({ chords: { new: "new" }, forVersion: 2 });
 });
+
+test("a renderer outage is not stored as a fresh render", async () => {
+  const rs = new RenderStore(dir);
+  const pipe = createRenderPipeline(rs);
+  rb.mockResolvedValueOnce({ ok: false, error: "Renderer unavailable" });
+  rc.mockResolvedValue({ ok: true, svg: "x" });
+  await pipe.renderAndStore("id", song(), 3);
+  expect(rs.get("id")).toBeUndefined(); // so the boot backfill picks it up again
+
+  // an older render stays in place (the web shows it as pending for the new version)
+  rb.mockResolvedValueOnce({ ok: true, staff: "s" });
+  await pipe.renderAndStore("id", song(), 3);
+  rb.mockResolvedValueOnce({ ok: false, error: "Renderer unavailable" });
+  await pipe.renderAndStore("id", song(), 4);
+  expect(rs.get("id")!.forVersion).toBe(3);
+
+  // a chord outage counts too
+  rb.mockResolvedValue({ ok: true, staff: "s" });
+  rc.mockResolvedValueOnce({ ok: false, error: "Renderer unavailable" });
+  await pipe.renderAndStore("id", song(), 5);
+  expect(rs.get("id")!.forVersion).toBe(3);
+});
+
+test("a real render error is still stored", async () => {
+  const rs = new RenderStore(dir);
+  rb.mockResolvedValueOnce({ ok: false, error: "bad note" });
+  rc.mockResolvedValue({ ok: true, svg: "x" });
+  await createRenderPipeline(rs).renderAndStore("id", song(), 1);
+  expect(rs.get("id")!.forVersion).toBe(1);
+});

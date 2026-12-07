@@ -6,7 +6,25 @@ export type ServerEnv = {
   dataDir: string;
   webDir: string;
   oidc: { issuerUrl: string; clientId: string; clientSecret: string };
+  /** Set when renders go to the isolated renderer service; null renders in-process (strict mode). */
+  renderer: RendererEnv | null;
 };
+
+export type RendererEnv = { url: string; token: string | null };
+
+/** SONGBOOK_RENDERER_URL (+ optional SONGBOOK_RENDERER_TOKEN), or null when unset. */
+export function rendererFromEnv(env: NodeJS.ProcessEnv = process.env): RendererEnv | null {
+  const raw = env.SONGBOOK_RENDERER_URL?.trim();
+  if (!raw) return null;
+  let url: URL;
+  try {
+    url = new URL(raw);
+  } catch {
+    throw new Error("SONGBOOK_RENDERER_URL must be an http(s) URL");
+  }
+  if (!/^https?:$/.test(url.protocol)) throw new Error("SONGBOOK_RENDERER_URL must be an http(s) URL");
+  return { url: url.href.replace(/\/$/, ""), token: env.SONGBOOK_RENDERER_TOKEN?.trim() || null };
+}
 
 /** Built PWA when running from the repository (the Docker image sets SONGBOOK_WEB_DIR). */
 const DEFAULT_WEB_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../web/build");
@@ -38,5 +56,6 @@ export function loadEnv(env: NodeJS.ProcessEnv = process.env): ServerEnv {
     dataDir: env.SONGBOOK_DATA_DIR?.trim() || "/data",
     webDir: env.SONGBOOK_WEB_DIR?.trim() || DEFAULT_WEB_DIR,
     oidc,
+    renderer: rendererFromEnv(env),
   };
 }

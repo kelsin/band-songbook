@@ -1,5 +1,5 @@
-// Bundles the server (and the workspace @songbook/format source) into dist/index.mjs for
-// the Docker image. The server's own npm dependencies stay external and are installed
+// Bundles the server (and the workspace @songbook/format source) into dist/index.mjs (and the
+// renderer service into dist/renderer.mjs) for the Docker image. The server's own npm dependencies stay external and are installed
 // next to it (`pnpm deploy --prod`).
 import fs from "node:fs";
 import { build } from "esbuild";
@@ -8,8 +8,9 @@ const pkg = JSON.parse(fs.readFileSync(new URL("./package.json", import.meta.url
 const deps = Object.keys(pkg.dependencies).filter((d) => !d.startsWith("@songbook/"));
 
 await build({
-  entryPoints: ["src/index.ts"],
-  outfile: "dist/index.mjs",
+  entryPoints: { index: "src/index.ts", renderer: "src/renderer.ts" },
+  outdir: "dist",
+  outExtension: { ".js": ".mjs" },
   bundle: true,
   platform: "node",
   format: "esm",

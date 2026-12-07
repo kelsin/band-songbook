@@ -4,6 +4,7 @@ import path from "node:path";
 import { extractChords, type Song } from "@songbook/format";
 import { assertSafeId } from "./ids";
 import { renderBlock, renderChordDiagram, type RenderResult } from "./lilypond";
+import { RENDERER_UNAVAILABLE } from "./rendererClient";
 
 export type SongRenders = {
   /** keyed "<sectionIndex>:<blockIndex>", `ly` blocks only */
@@ -30,6 +31,11 @@ function isSongRenders(x: unknown): x is SongRenders {
 }
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
+/** True when any block or chord failed only because the renderer could not be reached. */
+const hasOutage = (r: SongRenders) =>
+  Object.values(r.blocks).some((b) => !b.ok && b.error === RENDERER_UNAVAILABLE) ||
+  Object.values(r.chordErrors).includes(RENDERER_UNAVAILABLE);
 
 export async function renderSong(song: Song): Promise<SongRenders> {
   const out: SongRenders = { blocks: {}, chords: {}, chordErrors: {} };
@@ -119,8 +125,10 @@ export function createRenderPipeline(
     const p = (async () => {
       const result = await render(song);
       if (seq.get(id) === mine) {
-        renders.write(id, { ...result, forVersion: version });
         seq.delete(id);
+        // Keep whatever is stored: without forVersion for this version, the next boot re-renders it.
+        if (hasOutage(result)) console.warn(`render of ${id} skipped: ${RENDERER_UNAVAILABLE}; it will be retried at the next start`);
+        else renders.write(id, { ...result, forVersion: version });
       }
     })();
     pending.add(p);

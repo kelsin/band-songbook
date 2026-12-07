@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { parseTuning } from "@songbook/format";
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "vitest";
-import { checkSource, renderBlock, renderChordDiagram } from "../src/lilypond";
+import { checkSource, declaresStaff, enableSweepAfterRun, renderBlock, renderBlockLocal, renderChordDiagram } from "../src/lilypond";
 
 const bin = process.env.LILYPOND_BIN ?? "lilypond";
 const lilypondAvailable = spawnSync(bin, ["--version"]).status === 0;
@@ -360,6 +360,68 @@ describe.skipIf(!lilypondAvailable)("lilypond rendering", () => {
 // The script waits for the setsid() so the group kill on exit cannot race it.
 const escape = (dir: string) =>
   `perl -MPOSIX -e 'setsid(); open(F, ">", $ARGV[0]); close(F); sleep 1000' ${dir}/escaped.ready &`;
+
+// What the renderer service does: full LilyPond, no allowlist (isolation is the container's job).
+describe.skipIf(!lilypondAvailable)("renderer mode renders full LilyPond", () => {
+  test("PianoStaff with two staves", async () => {
+    const r = await renderBlockLocal(
+      "piano",
+      `\\new PianoStaff << \\new Staff { c'4 } \\new Staff { \\clef bass c4 } >>`,
+      standard,
+      false,
+    );
+    expect(r).toMatchObject({ ok: true });
+    if (r.ok) expect(r.staff).toContain("<svg");
+  });
+
+  test("\\override", async () => {
+    const r = await renderBlockLocal("generic", `\\override Staff.TimeSignature.stencil = ##f c'4`, standard, false);
+    expect(r).toMatchObject({ ok: true });
+  });
+
+  test("strict mode still rejects both", async () => {
+    expect((await renderBlockLocal("piano", `\\new PianoStaff << >>`, standard, true)).ok).toBe(false);
+    expect((await renderBlockLocal("generic", `\\override Staff.TimeSignature.stencil = ##f c'4`, standard, true)).ok).toBe(false);
+  });
+});
+
+describe("declaresStaff", () => {
+  test("staff-level contexts count", () => {
+    expect(declaresStaff(`\\new PianoStaff << \\new Staff { c4 } >>`)).toBe(true);
+    expect(declaresStaff(`\\new Lyrics \\lyricmode { a }`)).toBe(true);
+    expect(declaresStaff(`\\context ChordNames { c }`)).toBe(true);
+  });
+  test("voices, strings and comments do not", () => {
+    expect(declaresStaff(`<< \\new Voice { c4 } \\new Voice { e4 } >>`)).toBe(false);
+    expect(declaresStaff(`c4^"\\new Staff" % \\new Staff\nd4`)).toBe(false);
+    expect(declaresStaff(`%{ \\new Staff %} c4`)).toBe(false);
+  });
+});
+
+describe.skipIf(!lilypondAvailable)("renderer mode keeps the tab for voices", () => {
+  test("guitar with two Voice contexts still gets a tab", async () => {
+    const r = await renderBlockLocal("guitar", `<< \\new Voice { c'4 d'4 } \\new Voice { e4 f4 } >>`, standard, false);
+    expect(r).toMatchObject({ ok: true });
+    if (r.ok) expect(r.tab).toContain("<svg");
+  });
+});
+
+// Real sweeping (kill -1) is checked in e2e/run.sh inside the renderer container: here it
+// would kill the test runner. These tests check it is called, and only when enabled.
+describe("sweep after run", () => {
+  const fake = useFakeLilypond(() => "exit 1");
+  test("runs after every render, success or not, one at a time", async () => {
+    let calls = 0;
+    const disable = enableSweepAfterRun(() => void calls++);
+    try {
+      await Promise.all([renderBlock("generic", "c'4", standard), renderBlock("generic", "d'4", standard)]);
+    } finally {
+      disable();
+    }
+    expect(calls).toBe(2);
+    expect(fake.dir()).toBeTruthy();
+  });
+});
 
 describe("process cleanup", () => {
   const fake = useFakeLilypond((dir) =>

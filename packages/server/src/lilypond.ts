@@ -1,5 +1,12 @@
 // Renders user-supplied LilyPond music to SVG.
 //
+// Two modes. With SONGBOOK_RENDERER_URL set, `renderBlock`/`renderChordDiagram` call the
+// isolated renderer service (renderer.ts, a separate container with no secrets, no data
+// volume and no network), which accepts FULL LilyPond (Scheme, \include, ...): file and
+// network isolation comes from that container, not from this process. Unset (dev, tests,
+// single container), they render in-process and `checkSource` below restricts the source
+// ("strict mode"), as described next.
+//
 // Sandbox: LilyPond 2.23.12+ removed `-dsafe` ("Safe mode has been removed"; passing
 // it is a fatal error), and any .ly file can run Scheme (`#(system ...)`) or read host
 // files (`\include`, `\markup \verbatim-file`). So untrusted source is never handed to
@@ -16,6 +23,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { toLilyPondTuning, type Tuning } from "@songbook/format";
+import { rendererFromEnv } from "./config";
+import { httpRenderer } from "./rendererClient";
 
 export type RenderResult = { ok: true; staff: string; tab?: string } | { ok: false; error: string };
 export type ChordResult = { ok: true; svg: string } | { ok: false; error: string };
@@ -171,25 +180,54 @@ const HEADER = `\\version "2.24.0"
 \\paper { indent = 0 }
 `;
 
-export async function renderBlock(
+export function renderBlock(instrument: Instrument, source: string, tuning: Tuning): Promise<RenderResult> {
+  const remote = rendererFromEnv();
+  return remote ? httpRenderer(remote).block(instrument, source, tuning) : renderBlockLocal(instrument, source, tuning, true);
+}
+
+export function renderChordDiagram(chord: string, tuning: Tuning): Promise<ChordResult> {
+  const remote = rendererFromEnv();
+  return remote ? httpRenderer(remote).chord(chord, tuning) : renderChordLocal(chord, tuning);
+}
+
+const STRINGS_AND_COMMENTS = /"(?:[^"\\]|\\.)*"|%\{[\s\S]*?%\}|%[^\n]*/g;
+const STAFF_CONTEXT =
+  /\\(?:new|context)\s+(?:Staff|PianoStaff|GrandStaff|StaffGroup|TabStaff|ChoirStaff|Lyrics|ChordNames)\b/;
+
+/**
+ * Source that declares its own staves (`\new PianoStaff << ... >>`) must not be wrapped in
+ * a Staff. Voices and the like inside a normal staff do not count; strings and comments are ignored.
+ */
+export const declaresStaff = (source: string): boolean => STAFF_CONTEXT.test(source.replace(STRINGS_AND_COMMENTS, " "));
+
+/**
+ * Renders in this process. `strict` applies `checkSource`; the renderer service passes
+ * false and relies on its container for isolation (Scheme and \include can read any file
+ * this process can, so never call it unstrict outside a container with nothing to steal).
+ */
+export async function renderBlockLocal(
   instrument: Instrument,
   source: string,
   tuning: Tuning,
+  strict: boolean,
 ): Promise<RenderResult> {
-  const bad = checkSource(source);
+  const bad = strict ? checkSource(source) : null;
   if (bad) return { ok: false, error: bad };
   const withTab = instrument === "guitar" || instrument === "bass";
   const tunings = withTab ? lilyTuning(tuning) : "";
   if (tunings === null) return { ok: false, error: "Invalid tuning" };
 
   let ly = `${HEADER}music = {\n${source}\n}\n`;
-  ly += `\\book { \\bookOutputSuffix "staff" \\score { \\new Staff \\music \\layout {} } }\n`;
-  if (withTab) {
+  // Explicit staves go in as they are and get no tab.
+  const explicit = !strict && declaresStaff(source);
+  const staff = explicit ? "\\music" : "\\new Staff \\music";
+  ly += `\\book { \\bookOutputSuffix "staff" \\score { ${staff} \\layout {} } }\n`;
+  if (withTab && !explicit) {
     ly += `\\book { \\bookOutputSuffix "tab" \\score { \\new TabStaff \\with { ${tunings} } \\music \\layout {} } }\n`;
   }
-  const r = await runLilyPond(ly, withTab ? ["staff", "tab"] : ["staff"]);
+  const r = await runLilyPond(ly, withTab && !explicit ? ["staff", "tab"] : ["staff"]);
   if (!r.ok) return r;
-  return withTab ? { ok: true, staff: r.svgs[0]!, tab: r.svgs[1]! } : { ok: true, staff: r.svgs[0]! };
+  return withTab && !explicit ? { ok: true, staff: r.svgs[0]!, tab: r.svgs[1]! } : { ok: true, staff: r.svgs[0]! };
 }
 
 const CHORD = /^([A-G])([#b]?)(m7b5|maj7|maj9|7sus4|add9|dim7|sus2|sus4|aug|dim|m7|m9|m6|m|6|7|9|11|13)?(?:\/([A-G])([#b]?))?$/;
@@ -201,7 +239,7 @@ const QUALITY: Record<string, string> = {
 const lilyNote = (letter: string, acc: string) =>
   letter.toLowerCase() + (acc === "#" ? "is" : acc === "b" ? "es" : "");
 
-export async function renderChordDiagram(chord: string, tuning: Tuning): Promise<ChordResult> {
+export async function renderChordLocal(chord: string, tuning: Tuning): Promise<ChordResult> {
   const m = CHORD.exec(chord);
   if (!m) return { ok: false, error: "Unsupported chord name" };
   const tunings = lilyTuning(tuning);
@@ -225,9 +263,36 @@ const IGNORED_WARNING = /ignoring unsupported formats/;
 let active = 0;
 const waiting: (() => void)[] = [];
 
-/** Runs `fn` once fewer than LILYPOND_CONCURRENCY (default 2) LilyPond runs are active. */
+let sweeping = false;
+const killAll = () => {
+  // Every other process of this uid except PID 1 (tini) and this one.
+  try {
+    process.kill(-1, "SIGKILL");
+  } catch {
+    // nothing left to kill
+  }
+};
+let sweep = killAll;
+
+/**
+ * For the renderer service only: render one at a time and, after each run, kill every other
+ * process of this uid. A render can start processes that outlive it (Scheme `system`,
+ * setsid) and would otherwise tamper with later renders' temp files or burn CPU. It would
+ * kill unrelated processes anywhere else, so never enable it outside the renderer container.
+ * `kill` is replaceable for tests.
+ */
+export function enableSweepAfterRun(kill: () => void = killAll): () => void {
+  sweeping = true;
+  sweep = kill;
+  return () => {
+    sweeping = false;
+    sweep = killAll;
+  };
+}
+
+/** Runs `fn` once fewer than LILYPOND_CONCURRENCY (default 2; 1 when sweeping) LilyPond runs are active. */
 async function withSlot<T>(fn: () => Promise<T>): Promise<T> {
-  const limit = Math.max(1, Math.floor(Number(process.env.LILYPOND_CONCURRENCY)) || 2);
+  const limit = sweeping ? 1 : Math.max(1, Math.floor(Number(process.env.LILYPOND_CONCURRENCY)) || 2);
   if (active < limit) active++;
   else await new Promise<void>((resolve) => waiting.push(resolve)); // slot handed over
   try {
@@ -255,7 +320,13 @@ function runLilyPond(ly: string, suffixes: (string | null)[], failOnWarning = fa
   if (process.env.LILYPOND_REQUIRE_LIMITS === "1" && !prlimitPath()) {
     return Promise.resolve({ ok: false, error: "memory limits unavailable" });
   }
-  return withSlot(() => runLilyPondNow(ly, suffixes, failOnWarning));
+  return withSlot(async () => {
+    try {
+      return await runLilyPondNow(ly, suffixes, failOnWarning);
+    } finally {
+      if (sweeping) sweep();
+    }
+  });
 }
 
 async function runLilyPondNow(

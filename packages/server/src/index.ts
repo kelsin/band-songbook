@@ -8,16 +8,23 @@ import { registerStatic } from "./static";
 
 const env = loadEnv();
 
-const limits = lilypondLimits();
-if (limits.required && !limits.prlimit) {
-  // Renders would all fail closed; refuse to start rather than serve a broken library.
-  throw new Error("LILYPOND_REQUIRE_LIMITS=1 but prlimit is unavailable (Linux with util-linux required)");
+if (env.renderer) {
+  console.log(`Renderer: ${env.renderer.url} (full LilyPond in the isolated renderer service; in-process rendering is off)`);
+} else {
+  const limits = lilypondLimits();
+  if (limits.required && !limits.prlimit) {
+    // Renders would all fail closed; refuse to start rather than serve a broken library.
+    throw new Error("LILYPOND_REQUIRE_LIMITS=1 but prlimit is unavailable (Linux with util-linux required)");
+  }
+  console.log(
+    "Renderer: in-process, strict mode (source allowlist: no Scheme, \\new, \\set, \\override). Set SONGBOOK_RENDERER_URL to use the isolated renderer service for full LilyPond.",
+  );
+  console.log(
+    limits.prlimit
+      ? `LilyPond resource limits: enforced via ${limits.prlimit}${limits.required ? " (required)" : ""}`
+      : "LilyPond resource limits: NOT available (development only; set LILYPOND_REQUIRE_LIMITS=1 in production)",
+  );
 }
-console.log(
-  limits.prlimit
-    ? `LilyPond resource limits: enforced via ${limits.prlimit}${limits.required ? " (required)" : ""}`
-    : "LilyPond resource limits: NOT available (development only; set LILYPOND_REQUIRE_LIMITS=1 in production)",
-);
 
 const deps = createDeps({ dataDir: env.dataDir, auth: { baseUrl: env.baseUrl, provider: openIdProvider(env.oidc) } });
 // Warnings and errors only (failed OIDC exchanges, unhandled errors), as JSON on stdout.
