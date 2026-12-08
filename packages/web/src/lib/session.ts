@@ -184,7 +184,17 @@ export async function unlinkIdentity(id: string, f: typeof fetch = fetch): Promi
   }
 }
 
-export const linkPath = (providerId: string): string => `/auth/link/${encodeURIComponent(providerId)}`;
+/** Starts linking `providerId`: a same-origin POST that answers the provider URL to navigate to. */
+export async function startLink(providerId: string, f: typeof fetch = fetch): Promise<string | null> {
+  try {
+    const res = await f(`/auth/link/${encodeURIComponent(providerId)}`, { method: "POST", credentials: "same-origin" });
+    if (!res.ok) return null;
+    const url = ((await res.json()) as { url?: unknown }).url;
+    return typeof url === "string" ? url : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Outcome of a link attempt, from the `?link=` code the callback redirects with. */
 export function linkMessage(code: string | null): { ok: boolean; text: string } | null {

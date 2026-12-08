@@ -178,6 +178,19 @@ export class UserStore {
       .immediate();
   }
 
+  /** The identities row for a provider account, whoever owns it. */
+  identityRow(issuer: string, subject: string): { id: string; userId: string; createdAt: number } | undefined {
+    const row = this.db
+      .prepare("SELECT id, user_id, created_at FROM identities WHERE issuer = ? AND subject = ?")
+      .get(issuer, subject) as { id: string; user_id: string; created_at: number } | undefined;
+    return row && { id: row.id, userId: row.user_id, createdAt: row.created_at };
+  }
+
+  /** True while identity `identityId` still belongs to `userId`. */
+  ownsIdentity(userId: string, identityId: string): boolean {
+    return !!this.db.prepare("SELECT 1 FROM identities WHERE id = ? AND user_id = ?").get(identityId, userId);
+  }
+
   byIdentity(issuer: string, subject: string): User | undefined {
     const row = this.db
       .prepare("SELECT user_id FROM identities WHERE issuer = ? AND subject = ?")

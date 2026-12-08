@@ -8,6 +8,7 @@ import {
   fetchAccount,
   inviteCodeFromPath,
   linkMessage,
+  startLink,
   unlinkIdentity,
   loginPath,
   type KeyValueStore,
@@ -163,4 +164,13 @@ describe("sign-in methods", () => {
     expect(linkMessage("bogus")).toBeNull();
     expect(linkMessage(null)).toBeNull();
   });
+});
+
+test("startLink posts and returns the provider URL", async () => {
+  const f = stub(json(200, { url: "https://github.com/login/oauth/authorize?x=1" }));
+  expect(await startLink("git hub", f)).toBe("https://github.com/login/oauth/authorize?x=1");
+  expect(calls(f)[0]).toEqual(["/auth/link/git%20hub", { method: "POST", credentials: "same-origin" }]);
+  expect(await startLink("x", stub(json(401, {})))).toBeNull();
+  expect(await startLink("x", stub(json(200, {})))).toBeNull();
+  expect(await startLink("x", stub(new TypeError("offline")))).toBeNull();
 });

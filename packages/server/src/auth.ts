@@ -56,7 +56,12 @@ const FLOW_COOKIE = "songbook_oidc";
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const FLOW_TTL_MS = 10 * 60 * 1000;
 
-type SessionPayload = { exp: number; uid?: string; idn?: OidcIdentity };
+/**
+ * `uid` + `iid`: a full session, valid only while identities row `iid` still belongs to `uid`
+ * (unlinking a sign-in method ends the sessions made with it; cookies without `iid`, from
+ * before this check, are refused and just need one new sign-in). `idn` + `iat`: a pending session.
+ */
+type SessionPayload = { exp: number; iat?: number; uid?: string; iid?: string; idn?: OidcIdentity };
 type FlowPayload = {
   exp: number;
   provider: string;
@@ -114,13 +119,18 @@ function resolveSession(request: FastifyRequest): Session | null {
   const payload = readSigned<SessionPayload>(request, SESSION_COOKIE, now());
   if (!payload) return null;
   if (payload.uid) {
+    if (!payload.iid || !users.ownsIdentity(payload.uid, payload.iid)) return null;
     const user = users.get(payload.uid);
     return user ? { user } : null;
   }
   if (payload.idn) {
-    // The identity may have become a user since (e.g. invite accepted in another tab).
-    const user = users.byIdentity(payload.idn.issuer, payload.idn.subject);
-    return user ? { user } : { pending: payload.idn };
+    const row = users.identityRow(payload.idn.issuer, payload.idn.subject);
+    if (!row) return { pending: payload.idn };
+    // The identity belongs to a user now. Only a pending cookie issued after that point may become a
+    // full session; one issued earlier must not gain access to an account linked later.
+    if (typeof payload.iat !== "number" || row.createdAt > payload.iat) return null;
+    const user = users.get(row.userId);
+    return user ? { user } : null;
   }
   return null;
 }
@@ -166,12 +176,28 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   app.decorate("songbookAuth", { users, now });
   app.decorateRequest("user", null);
 
-  const startSession = (reply: FastifyReply, s: { uid: string } | { idn: OidcIdentity }) =>
-    reply.setCookie(SESSION_COOKIE, encode({ ...s, exp: now() + SESSION_TTL_MS }), {
+  const startSession = (reply: FastifyReply, s: { uid: string; identity: OidcIdentity } | { idn: OidcIdentity }) => {
+    let body: Record<string, unknown>;
+    if ("idn" in s) body = { idn: s.idn, iat: now() };
+    else {
+      const row = users.identityRow(s.identity.issuer, s.identity.subject);
+      if (!row || row.userId !== s.uid) throw new Error("identity does not belong to the user");
+      body = { uid: s.uid, iid: row.id };
+    }
+    return reply.setCookie(SESSION_COOKIE, encode({ ...body, exp: now() + SESSION_TTL_MS }), {
       ...cookieOpts,
       path: "/",
       maxAge: SESSION_TTL_MS / 1000,
     });
+  };
+
+  /** State-changing requests that do not ride on JSON bodies must come from this origin. */
+  const baseOrigin = new URL(base).origin;
+  const sameOrigin = (request: FastifyRequest, reply: FastifyReply): boolean => {
+    if (request.headers.origin === baseOrigin) return true;
+    reply.code(403).send({ error: "forbidden origin" });
+    return false;
+  };
 
   const fail = (reply: FastifyReply, err: unknown) => {
     if (err instanceof UserStoreError) return reply.code(STATUS[err.code]).send({ error: err.message });
@@ -218,8 +244,8 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     return session.pending;
   };
 
-  const login = async (provider: AuthProvider | undefined, reply: FastifyReply, linkUid?: string) => {
-    if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
+  /** Sets the flow cookie and returns the provider's authorization URL. */
+  const startFlow = async (provider: AuthProvider, reply: FastifyReply, linkUid?: string): Promise<string> => {
     const flow: FlowPayload = {
       exp: now() + FLOW_TTL_MS,
       provider: provider.id,
@@ -236,7 +262,12 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
       codeChallenge,
     });
     reply.setCookie(FLOW_COOKIE, encode(flow), { ...cookieOpts, path: "/auth", maxAge: FLOW_TTL_MS / 1000 });
-    return reply.redirect(url);
+    return url;
+  };
+
+  const login = async (provider: AuthProvider | undefined, reply: FastifyReply) => {
+    if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
+    return reply.redirect(await startFlow(provider, reply));
   };
 
   const callback = async (provider: AuthProvider | undefined, request: FastifyRequest, reply: FastifyReply) => {
@@ -282,7 +313,7 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
       return account("ok");
     }
     const user = users.byIdentity(identity.issuer, identity.subject);
-    startSession(reply, user ? { uid: user.id } : { idn: identity });
+    startSession(reply, user ? { uid: user.id, identity } : { idn: identity });
     return reply.redirect(`${base}/`);
   };
 
@@ -292,18 +323,23 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   app.get<{ Params: { provider: string } }>("/auth/callback/:provider", (request, reply) =>
     callback(byId.get(request.params.provider as ProviderId), request, reply),
   );
-  // A plain GET that only starts the redirect: nothing is bound without the signed flow cookie.
-  app.get<{ Params: { provider: string } }>("/auth/link/:provider", (request, reply) => {
+  // Same-origin POST (not a navigation an other site can trigger); answers the provider URL for the
+  // page to navigate to, so no form redirect has to satisfy the CSP's form-action.
+  app.post<{ Params: { provider: string } }>("/auth/link/:provider", async (request, reply) => {
+    if (!sameOrigin(request, reply)) return reply;
     const session = resolveSession(request);
     if (!session || !("user" in session)) return reply.code(401).send({ error: "unauthorized" });
-    return login(byId.get(request.params.provider as ProviderId), reply, session.user.id);
+    const provider = byId.get(request.params.provider as ProviderId);
+    if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
+    return { url: await startFlow(provider, reply, session.user.id) };
   });
   if (legacy) {
     app.get("/auth/login", (_request, reply) => login(cfg.providers[0], reply));
     app.get("/auth/callback", (request, reply) => callback(cfg.providers[0], request, reply));
   }
 
-  app.post("/auth/logout", async (_request, reply) => {
+  app.post("/auth/logout", async (request, reply) => {
+    if (!sameOrigin(request, reply)) return reply;
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
     return reply.code(204).send();
   });
@@ -344,7 +380,7 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
       if (!pending) return reply;
       return limited("setup", pending, "invalid_token", reply, () => {
         const user = users.claimAdmin(request.body.token, setupToken, pending);
-        startSession(reply, { uid: user.id });
+        startSession(reply, { uid: user.id, identity: pending });
         return { user };
       });
     },
@@ -355,7 +391,7 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     if (!pending) return reply;
     return limited("invite", pending, "invalid_invite", reply, () => {
       const user = users.acceptInvite(request.params.code, pending);
-      startSession(reply, { uid: user.id });
+      startSession(reply, { uid: user.id, identity: pending });
       return { user };
     });
   });

@@ -89,7 +89,7 @@ function migrateIdentities(db: Db) {
   db.transaction(() => {
     db.prepare(
       `INSERT OR IGNORE INTO identities (id, user_id, issuer, subject, provider, name, created_at)
-       SELECT lower(hex(randomblob(16))), i.user_id, i.issuer, i.subject, 'oidc', u.name, ?
+       SELECT lower(hex(randomblob(16))), i.user_id, i.issuer, i.subject, CASE WHEN i.issuer = 'https://accounts.google.com' THEN 'google' ELSE 'oidc' END, u.name, ?
        FROM user_identities i JOIN users u ON u.id = i.user_id`,
     ).run(Date.now());
     db.exec("DROP TABLE user_identities");
@@ -111,6 +111,7 @@ export function getRevision(db: Db): number {
 export function openDb(path: string): Db {
   const db = new Database(path);
   db.pragma("journal_mode = WAL");
+  db.pragma("foreign_keys = ON");
   db.exec(SCHEMA);
   migrateIdentities(db);
   // playlists.song_ids: JSON array of song ids (order = play order).

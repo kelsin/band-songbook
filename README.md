@@ -28,11 +28,11 @@ On startup the server reindexes the song files in `/data/songs` and renders, in 
 | --- | --- | --- |
 | `SONGBOOK_BASE_URL` | yes | Public URL of this instance, e.g. `https://songs.example.com`. The redirect URIs to register are listed under "Sign-in". |
 | `SONGBOOK_SESSION_SECRET` | yes | At least 32 characters. Signs the session cookies; changing it signs everyone out. |
-| `SONGBOOK_SETUP_TOKEN` | first run | At least 32 characters. The first person to sign in and enter it on the "Finish signing in" screen becomes the admin. Others join through invite links (Admin page). Remove it once the admin exists (unset disables the claim). |
+| `SONGBOOK_SETUP_TOKEN` | first run | At least 32 characters. The first person to sign in and enter it on the "Finish signing in" screen becomes the admin. Others join through invite links (Admin page). **Unset it once the admin exists**: any GitHub, Discord or Google user can reach the claim screen, and the token is the only thing stopping them (unset disables the claim). |
 | `SONGBOOK_GITHUB_CLIENT_ID`, `SONGBOOK_GITHUB_CLIENT_SECRET` | one provider | Enables "Sign in with GitHub". Set both or neither. |
 | `SONGBOOK_DISCORD_CLIENT_ID`, `SONGBOOK_DISCORD_CLIENT_SECRET` | one provider | Enables "Sign in with Discord". Set both or neither. |
 | `SONGBOOK_GOOGLE_CLIENT_ID`, `SONGBOOK_GOOGLE_CLIENT_SECRET` | one provider | Enables "Sign in with Google". Set both or neither. |
-| `SONGBOOK_OIDC_ISSUER`, `SONGBOOK_OIDC_CLIENT_ID`, `SONGBOOK_OIDC_CLIENT_SECRET` | one provider | Optional generic OpenID Connect provider (Keycloak, Authentik, Authelia, Dex, ...). Issuer must be https; discovery is read from `<issuer>/.well-known/openid-configuration`. Set all three or none. |
+| `SONGBOOK_OIDC_ISSUER`, `SONGBOOK_OIDC_CLIENT_ID`, `SONGBOOK_OIDC_CLIENT_SECRET` | one provider | Optional generic OpenID Connect provider (Keycloak, Authentik, Authelia, Dex, ...). Issuer must be https (enforced by openid-client); discovery is read from `<issuer>/.well-known/openid-configuration`. Set all three or none. |
 | `SONGBOOK_RENDERER_URL` | production | URL of the renderer service, e.g. `http://renderer:8081`. Set: renders go there and accept full LilyPond. Unset: renders run in-process in strict mode (development only). |
 | `SONGBOOK_RENDERER_TOKEN` | no | If set on the renderer, requests need `Authorization: Bearer <token>`; set the same value on the app. A convenience check only, not a security control: the network isolation is what protects the renderer. |
 | `LILYPOND_CONCURRENCY` | no | LilyPond renders run at once in strict mode (default 2). The renderer service always renders one at a time. |
@@ -61,7 +61,7 @@ Creating the apps:
 
 The sign-in flows are plain top-level redirects (GET), so they need no change to the Content-Security-Policy.
 
-One account can have several sign-in methods. Signed in, open Account (Sign-in methods) to link another configured provider or unlink one (the last one cannot be removed). Linking is always explicit: nothing is ever matched by email or username. Signing in with a provider that is not linked to any account looks like a new person (the "Finish signing in" screen, which needs the setup token or an invite). Existing deployments' single sign-in is kept as a method of its generic OIDC provider.
+One account can have several sign-in methods. Signed in, open Account (Sign-in methods) to link another configured provider or unlink one (the last one cannot be removed). Unlinking ends the sessions that were signed in with that method. Linking is always explicit: nothing is ever matched by email or username. Signing in with a provider that is not linked to any account looks like a new person (the "Finish signing in" screen, which needs the setup token or an invite). Existing deployments' single sign-in is kept as a method of its generic OIDC provider.
 
 There is no account recovery tooling: a member who loses access to all their linked providers has to be re-invited as a new user (their old account and roles stay behind).
 

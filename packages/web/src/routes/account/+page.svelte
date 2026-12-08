@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { type Account, fetchAccount, linkMessage, linkPath, unlinkIdentity } from "../../lib/session";
+  import { type Account, fetchAccount, linkMessage, startLink, unlinkIdentity } from "../../lib/session";
 
   let account = $state<Account | null>(null);
   let loaded = $state(false);
@@ -17,6 +17,12 @@
     message = linkMessage(new URLSearchParams(location.search).get("link"));
     void load();
   });
+
+  async function link(id: string) {
+    const url = await startLink(id);
+    if (url) location.assign(url);
+    else message = { ok: false, text: "Could not start linking. Try again." };
+  }
 
   async function unlink(id: string, label: string) {
     if (!confirm(`Remove ${label} as a way to sign in?`)) return;
@@ -48,7 +54,7 @@
       {/each}
     </ul>
     {#each account.providers.filter((p) => !account!.identities.some((i) => i.provider === p.id)) as p (p.id)}
-      <p><a href={linkPath(p.id)} data-sveltekit-reload>Link {p.name}</a></p>
+      <p><button type="button" onclick={() => link(p.id)}>Link {p.name}</button></p>
     {/each}
   {/if}
 </main>

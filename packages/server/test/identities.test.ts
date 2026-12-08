@@ -18,9 +18,15 @@ describe("identities migration", () => {
   });
   afterEach(() => fs.rmSync(dir, { recursive: true, force: true }));
 
+  test("foreign keys are enforced", () => {
+    const db = openDb(":memory:");
+    expect(() => db.prepare("INSERT INTO identities VALUES ('i', 'nobody', 'a', 'b', 'oidc', 'n', 1)").run()).toThrow(/FOREIGN KEY/);
+  });
+
   test("moves single-identity rows into identities and keeps sign-in working", () => {
     const file = path.join(dir, "songbook.db");
     const old = new Database(file);
+    old.pragma("foreign_keys = OFF");
     old.exec(`
       CREATE TABLE users (id TEXT PRIMARY KEY, name TEXT NOT NULL);
       CREATE TABLE user_identities (
@@ -28,8 +34,9 @@ describe("identities migration", () => {
         user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
         PRIMARY KEY (issuer, subject)
       );
-      INSERT INTO users VALUES ('u1', 'Alice'), ('u2', 'Bob');
-      INSERT INTO user_identities VALUES ('https://idp.test', 'a-sub', 'u1'), ('https://idp.test', 'b-sub', 'u2');
+      INSERT INTO users VALUES ('u1', 'Alice'), ('u2', 'Bob'), ('u3', 'Gail');
+      INSERT INTO user_identities VALUES ('https://idp.test', 'a-sub', 'u1'), ('https://idp.test', 'b-sub', 'u2'),
+        ('https://accounts.google.com', 'g-sub', 'u3'), ('https://idp.test', 'orphan', 'gone');
     `);
     old.close();
 
@@ -37,14 +44,18 @@ describe("identities migration", () => {
     const users = new UserStore(db);
     expect(users.byIdentity("https://idp.test", "a-sub")?.id).toBe("u1");
     expect(users.byIdentity("https://idp.test", "b-sub")?.name).toBe("Bob");
+    expect(users.identities("u3")[0]!.provider).toBe("google");
+    expect(users.identityRow("https://idp.test", "orphan")).toBeUndefined();
     expect(users.identities("u1")).toEqual([{ id: expect.any(String), provider: "oidc", name: "Alice" }]);
     expect(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'user_identities'").get()).toBeUndefined();
+    const before = users.identities("u1");
     db.close();
 
     // Forward-only and idempotent: a second boot changes nothing.
     const again = new UserStore(openDb(file));
     expect(again.identities("u1")).toHaveLength(1);
-    expect(again.list()).toHaveLength(2);
+    expect(again.list()).toHaveLength(3);
+    expect(again.identities("u1")).toEqual(before);
   });
 });
 
