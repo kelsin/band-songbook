@@ -157,3 +157,56 @@ export function inviteCodeFromPath(pathname: string): string | null {
 export const rememberInviteCode = (s: KeyValueStore, code: string) => s.setItem(INVITE_KEY, code);
 export const peekInviteCode = (s: KeyValueStore): string | null => s.getItem(INVITE_KEY);
 export const forgetInviteCode = (s: KeyValueStore) => s.removeItem(INVITE_KEY);
+
+export type LinkedIdentity = { id: string; provider: string; name: string };
+export type Account = { identities: LinkedIdentity[]; providers: Provider[] };
+
+/** The signed-in user's sign-in methods, or null when they cannot be loaded. */
+export async function fetchAccount(f: typeof fetch = fetch): Promise<Account | null> {
+  try {
+    const res = await f("/api/me", { credentials: "same-origin" });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { identities?: unknown; providers?: unknown };
+    if (!Array.isArray(body.identities) || !Array.isArray(body.providers)) return null;
+    return { identities: body.identities as LinkedIdentity[], providers: body.providers as Provider[] };
+  } catch {
+    return null;
+  }
+}
+
+export async function unlinkIdentity(id: string, f: typeof fetch = fetch): Promise<"ok" | "last" | "error"> {
+  try {
+    const res = await f(`/api/me/identities/${encodeURIComponent(id)}`, { method: "DELETE", credentials: "same-origin" });
+    if (res.ok) return "ok";
+    return res.status === 409 ? "last" : "error";
+  } catch {
+    return "error";
+  }
+}
+
+export const linkPath = (providerId: string): string => `/auth/link/${encodeURIComponent(providerId)}`;
+
+/** Outcome of a link attempt, from the `?link=` code the callback redirects with. */
+export function linkMessage(code: string | null): { ok: boolean; text: string } | null {
+  switch (code) {
+    case "ok":
+      return { ok: true, text: "Sign-in method linked." };
+    case "taken":
+      return { ok: false, text: "That account is already linked to a different account." };
+    case "session":
+      return { ok: false, text: "Your session changed while linking. Try again." };
+    case "failed":
+      return { ok: false, text: "Linking failed. Try again." };
+    default:
+      return null;
+  }
+}
+
+/** Ends the session (the cookie is cleared server-side). */
+export async function signOut(f: typeof fetch = fetch): Promise<void> {
+  try {
+    await f("/auth/logout", { method: "POST", credentials: "same-origin" });
+  } catch {
+    // offline: the caller reloads anyway
+  }
+}

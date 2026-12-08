@@ -7,6 +7,7 @@
     type ClaimResult,
     forgetInviteCode,
     peekInviteCode,
+    signOut,
   } from "../session";
 
   let { name }: { name: string } = $props();
@@ -27,6 +28,11 @@
       return;
     }
     message = claimErrorText(r);
+  }
+
+  async function useAnother() {
+    await signOut();
+    location.assign("/");
   }
 
   onMount(async () => {
@@ -62,6 +68,10 @@
   {:else}
     {#if message}<p role="alert">{message}</p>{/if}
     <p>To join, open the invite link an admin sent you.</p>
+    <p>
+      Already have an account? Sign in with your original method, then link this one under Sign-in methods.
+      <button type="button" onclick={useAnother}>Use a different sign-in method</button>
+    </p>
 
     <h2>Set up this songbook</h2>
     <form onsubmit={claim}>

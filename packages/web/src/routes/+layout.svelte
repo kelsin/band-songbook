@@ -120,6 +120,7 @@
   <a href="/">Library</a>
   <a href="/playlists">Playlists</a>
   <a href="/setlists">Set lists</a>
+  <a href="/account">Account</a>
   {#if isAdmin}<a href="/admin">Admin</a>{/if}
   <span class="sync">
     {#if $status}

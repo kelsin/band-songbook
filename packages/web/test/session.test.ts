@@ -5,7 +5,10 @@ import {
   claimErrorText,
   decideScreen,
   fetchMe,
+  fetchAccount,
   inviteCodeFromPath,
+  linkMessage,
+  unlinkIdentity,
   loginPath,
   type KeyValueStore,
   peekInviteCode,
@@ -133,4 +136,31 @@ describe("invite code persistence", () => {
 
 test("loginPath links to the provider's login route", () => {
   expect(loginPath("github")).toBe("/auth/login/github");
+});
+
+describe("sign-in methods", () => {
+  test("fetchAccount reads identities and providers", async () => {
+    const body = { user: {}, identities: [{ id: "i", provider: "github", name: "A" }], providers: [{ id: "github", name: "GitHub" }] };
+    expect(await fetchAccount(stub(json(200, body)))).toEqual({ identities: body.identities, providers: body.providers });
+    expect(await fetchAccount(stub(json(401, {})))).toBeNull();
+    expect(await fetchAccount(stub(json(200, { user: {} })))).toBeNull();
+    expect(await fetchAccount(stub(new TypeError("offline")))).toBeNull();
+  });
+
+  test("unlinkIdentity maps the status", async () => {
+    expect(await unlinkIdentity("a/b", stub(new Response(null, { status: 204 })))).toBe("ok");
+    expect(await unlinkIdentity("x", stub(json(409, {})))).toBe("last");
+    expect(await unlinkIdentity("x", stub(json(500, {})))).toBe("error");
+    expect(await unlinkIdentity("x", stub(new TypeError("offline")))).toBe("error");
+    const f = stub(new Response(null, { status: 204 }));
+    await unlinkIdentity("a/b", f);
+    expect(calls(f)[0]).toEqual(["/api/me/identities/a%2Fb", { method: "DELETE", credentials: "same-origin" }]);
+  });
+
+  test("linkMessage", () => {
+    expect(linkMessage("ok")?.ok).toBe(true);
+    expect(linkMessage("taken")).toEqual({ ok: false, text: expect.stringContaining("different account") });
+    expect(linkMessage("bogus")).toBeNull();
+    expect(linkMessage(null)).toBeNull();
+  });
 });

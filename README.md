@@ -61,7 +61,9 @@ Creating the apps:
 
 The sign-in flows are plain top-level redirects (GET), so they need no change to the Content-Security-Policy.
 
-Accounts are separate per provider: the same person signing in with GitHub and with Discord is two users, each needing the setup token or an invite.
+One account can have several sign-in methods. Signed in, open Account (Sign-in methods) to link another configured provider or unlink one (the last one cannot be removed). Linking is always explicit: nothing is ever matched by email or username. Signing in with a provider that is not linked to any account looks like a new person (the "Finish signing in" screen, which needs the setup token or an invite). Existing deployments' single sign-in is kept as a method of its generic OIDC provider.
+
+There is no account recovery tooling: a member who loses access to all their linked providers has to be re-invited as a new user (their old account and roles stay behind).
 
 ### Isolation
 
