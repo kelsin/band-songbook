@@ -618,6 +618,186 @@ describe("several providers", () => {
   });
 });
 
+describe("account linking", () => {
+  let app: FastifyInstance;
+  let users: UserStore;
+  const calls: Record<string, Parameters<AuthProvider["authorizationUrl"]>[0][]> = {};
+  /** Provider whose code is the subject to sign in as ("code=1"). */
+  const make = (id: "github" | "discord"): AuthProvider => ({
+    id,
+    name: id,
+    async authorizationUrl(p) {
+      (calls[id] ??= []).push(p);
+      return `https://${id}.test/authorize?state=${p.state}`;
+    },
+    async exchange(p) {
+      const sub = p.callbackUrl.searchParams.get("code");
+      if (!sub) throw new Error("bad code");
+      return { issuer: id, subject: sub, name: `${id}-${sub}` };
+    },
+  });
+
+  beforeEach(() => {
+    now = Date.UTC(2026, 0, 1);
+    users = new UserStore(openDb(":memory:"), clock);
+    app = Fastify();
+    registerAuthRoutes(app, users, {
+      baseUrl: "http://localhost:3000",
+      sessionSecret: SECRET,
+      setupToken: SETUP,
+      providers: [make("github"), make("discord")],
+      now: clock,
+    });
+  });
+  afterEach(() => app.close());
+
+  const as = (cookie: string) => ({ cookies: { [SESSION_COOKIE]: cookie } });
+  const val = (res: { cookies: { name: string; value: string }[] }, name: string) =>
+    res.cookies.find((c) => c.name === name)?.value;
+
+  /** Starts a flow (login or link) and returns the callback request for `sub`. */
+  async function flow(id: string, kind: "login" | "link", sub: string, session?: string) {
+    const start = await app.inject({
+      method: "GET",
+      url: kind === "login" ? `/auth/login/${id}` : `/auth/link/${id}`,
+      ...(session ? as(session) : {}),
+    });
+    const state = calls[id]!.at(-1)!.state;
+    return { start, state, cb: (provider = id, cookies: Record<string, string> = {}) =>
+      app.inject({
+        method: "GET",
+        url: `/auth/callback/${provider}?code=${sub}&state=${state}`,
+        cookies: { songbook_oidc: val(start, "songbook_oidc")!, ...cookies },
+      }) };
+  }
+
+  async function signIn(id: "github" | "discord", sub: string): Promise<string> {
+    const f = await flow(id, "login", sub);
+    return val(await f.cb(), SESSION_COOKIE)!;
+  }
+
+  async function admin(): Promise<string> {
+    const pending = await signIn("github", "1");
+    const res = await app.inject({ method: "POST", url: "/api/setup", payload: { token: SETUP }, ...as(pending) });
+    return val(res, SESSION_COOKIE)!;
+  }
+
+  const me = async (cookie: string) => (await app.inject({ method: "GET", url: "/api/me", ...as(cookie) })).json();
+
+  test("/api/me lists linked identities and configured providers for a signed-in user", async () => {
+    const a = await admin();
+    const body = await me(a);
+    expect(body.identities).toEqual([{ id: expect.any(String), provider: "github", name: "github-1" }]);
+    expect(body.providers).toEqual([{ id: "github", name: "github" }, { id: "discord", name: "discord" }]);
+  });
+
+  test("link flow attaches the identity without changing the session", async () => {
+    const a = await admin();
+    const f = await flow("discord", "link", "5", a);
+    expect(f.start.statusCode).toBe(302);
+    expect(calls.discord!.at(-1)!.redirectUri).toBe("http://localhost:3000/auth/callback/discord");
+    const cb = await f.cb("discord", as(a).cookies);
+    expect(cb.statusCode).toBe(302);
+    expect(cb.headers.location).toBe("http://localhost:3000/account?link=ok");
+    expect(val(cb, SESSION_COOKIE)).toBeUndefined();
+    expect((await me(a)).identities.map((i: { provider: string }) => i.provider)).toEqual(["github", "discord"]);
+    // The new method signs in as the same user.
+    const viaDiscord = await signIn("discord", "5");
+    expect((await me(viaDiscord)).user.id).toBe((await me(a)).user.id);
+  });
+
+  test("linking requires a signed-in user", async () => {
+    expect((await app.inject({ method: "GET", url: "/auth/link/discord" })).statusCode).toBe(401);
+    const pending = await signIn("github", "1");
+    expect((await app.inject({ method: "GET", url: "/auth/link/discord", ...as(pending) })).statusCode).toBe(401);
+    expect((await app.inject({ method: "GET", url: "/auth/link/nope", ...as(await admin()) })).statusCode).toBe(404);
+  });
+
+  test("linking an identity that belongs to another user is refused without saying whose", async () => {
+    const a = await admin();
+    const invite = (await app.inject({ method: "POST", url: "/api/invites", ...as(a) })).json().code;
+    const bobPending = await signIn("discord", "7");
+    await app.inject({ method: "POST", url: `/api/invites/${invite}/accept`, ...as(bobPending) });
+    const f = await flow("discord", "link", "7", a);
+    const cb = await f.cb("discord", as(a).cookies);
+    expect(cb.headers.location).toBe("http://localhost:3000/account?link=taken");
+    expect((await me(a)).identities).toHaveLength(1);
+  });
+
+  test("linking the same identity twice is a no-op success", async () => {
+    const a = await admin();
+    for (let i = 0; i < 2; i++) {
+      const f = await flow("discord", "link", "5", a);
+      expect((await f.cb("discord", as(a).cookies)).headers.location).toBe("http://localhost:3000/account?link=ok");
+    }
+    expect((await me(a)).identities).toHaveLength(2);
+  });
+
+  test("link fails when the session expired or changed mid-flow", async () => {
+    const a = await admin();
+    const f = await flow("discord", "link", "5", a);
+    // Session gone.
+    const none = await f.cb();
+    expect(none.headers.location).toBe("http://localhost:3000/account?link=session");
+    // A different user's session.
+    const invite = (await app.inject({ method: "POST", url: "/api/invites", ...as(a) })).json().code;
+    const bobPending = await signIn("discord", "7");
+    const bob = val(await app.inject({ method: "POST", url: `/api/invites/${invite}/accept`, ...as(bobPending) }), SESSION_COOKIE)!;
+    const g = await flow("discord", "link", "5", a);
+    expect((await g.cb("discord", as(bob).cookies)).headers.location).toBe("http://localhost:3000/account?link=session");
+    expect((await me(a)).identities).toHaveLength(1);
+    expect((await me(bob)).identities).toHaveLength(1);
+  });
+
+  test("a login flow can never link, and a link flow can never sign in", async () => {
+    const a = await admin();
+    const login = await flow("discord", "login", "5");
+    const cb = await login.cb("discord", as(a).cookies);
+    // It signed in as the (new, pending) discord identity; the admin got nothing linked.
+    expect(val(cb, SESSION_COOKIE)).toBeDefined();
+    expect((await me(a)).identities).toHaveLength(1);
+
+    const link = await flow("discord", "link", "5", a);
+    const lcb = await link.cb("discord", as(a).cookies);
+    expect(val(lcb, SESSION_COOKIE)).toBeUndefined();
+    // A link flow replayed with no session does not start one either.
+    const link2 = await flow("discord", "link", "6", a);
+    expect(val(await link2.cb(), SESSION_COOKIE)).toBeUndefined();
+  });
+
+  test("a link callback for another provider is rejected", async () => {
+    const a = await admin();
+    const f = await flow("discord", "link", "5", a);
+    const cb = await f.cb("github", as(a).cookies);
+    expect(cb.statusCode).toBe(400);
+    expect((await me(a)).identities).toHaveLength(1);
+  });
+
+  test("a failed provider exchange on a link flow reports failure and links nothing", async () => {
+    const a = await admin();
+    const start = await app.inject({ method: "GET", url: "/auth/link/discord", ...as(a) });
+    const cb = await app.inject({
+      method: "GET",
+      url: `/auth/callback/discord?state=${calls.discord!.at(-1)!.state}`,
+      cookies: { songbook_oidc: val(start, "songbook_oidc")!, ...as(a).cookies },
+    });
+    expect(cb.headers.location).toBe("http://localhost:3000/account?link=failed");
+  });
+
+  test("unlink one of two; the last one is refused", async () => {
+    const a = await admin();
+    const f = await flow("discord", "link", "5", a);
+    await f.cb("discord", as(a).cookies);
+    const [first, second] = (await me(a)).identities;
+    expect((await app.inject({ method: "DELETE", url: `/api/me/identities/${second.id}`, ...as(a) })).statusCode).toBe(204);
+    const last = await app.inject({ method: "DELETE", url: `/api/me/identities/${first.id}`, ...as(a) });
+    expect(last.statusCode).toBe(409);
+    expect((await app.inject({ method: "DELETE", url: "/api/me/identities/nope", ...as(a) })).statusCode).toBe(404);
+    expect((await app.inject({ method: "DELETE", url: `/api/me/identities/${first.id}` })).statusCode).toBe(401);
+    expect((await me(a)).identities).toHaveLength(1);
+  });
+});
+
 function baseCfg(): AuthConfig {
   return {
     baseUrl: "http://localhost:3000",

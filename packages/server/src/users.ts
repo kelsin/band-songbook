@@ -4,7 +4,16 @@ import { bumpRevision, type Db } from "./db";
 export type User = { id: string; name: string; isAdmin: boolean; roles: string[] };
 
 /** A verified OIDC identity. `(issuer, subject)` is the stable identity key. */
-export type OidcIdentity = { issuer: string; subject: string; name: string };
+export type OidcIdentity = {
+  issuer: string;
+  subject: string;
+  name: string;
+  /** Sign-in provider id ("github", ...); stamped by the auth routes. Defaults to "oidc". */
+  provider?: string;
+};
+
+/** A sign-in method linked to a user. */
+export type LinkedIdentity = { id: string; provider: string; name: string };
 
 export type UserStoreErrorCode =
   | "invalid_token"
@@ -14,6 +23,8 @@ export type UserStoreErrorCode =
   | "forbidden"
   | "unknown_role"
   | "invalid_role"
+  | "identity_taken"
+  | "last_identity"
   | "not_found";
 
 export class UserStoreError extends Error {
@@ -129,9 +140,47 @@ export class UserStore {
     if (r.changes > 0) bumpRevision(this.db);
   }
 
+  identities(userId: string): LinkedIdentity[] {
+    return this.db
+      .prepare("SELECT id, provider, name FROM identities WHERE user_id = ? ORDER BY created_at, rowid")
+      .all(userId) as LinkedIdentity[];
+  }
+
+  /** Attaches a verified identity to an existing user. Idempotent for the same user. */
+  linkIdentity(userId: string, identity: OidcIdentity): "linked" | "exists" {
+    return this.db
+      .transaction((): "linked" | "exists" => {
+        if (!this.db.prepare("SELECT 1 FROM users WHERE id = ?").get(userId)) {
+          throw new UserStoreError("not_found", "no such user");
+        }
+        const owner = this.db
+          .prepare("SELECT user_id FROM identities WHERE issuer = ? AND subject = ?")
+          .get(identity.issuer, identity.subject) as { user_id: string } | undefined;
+        if (owner) {
+          if (owner.user_id === userId) return "exists";
+          throw new UserStoreError("identity_taken", "already linked to a different account");
+        }
+        this.insertIdentity(userId, identity);
+        return "linked";
+      })
+      .immediate();
+  }
+
+  /** Removes one sign-in method; the user's last one cannot be removed. */
+  unlinkIdentity(userId: string, identityId: string): void {
+    this.db
+      .transaction(() => {
+        const mine = this.db.prepare("SELECT id FROM identities WHERE user_id = ?").all(userId) as { id: string }[];
+        if (!mine.some((i) => i.id === identityId)) throw new UserStoreError("not_found", "no such sign-in method");
+        if (mine.length <= 1) throw new UserStoreError("last_identity", "cannot remove the last sign-in method");
+        this.db.prepare("DELETE FROM identities WHERE id = ? AND user_id = ?").run(identityId, userId);
+      })
+      .immediate();
+  }
+
   byIdentity(issuer: string, subject: string): User | undefined {
     const row = this.db
-      .prepare("SELECT user_id FROM user_identities WHERE issuer = ? AND subject = ?")
+      .prepare("SELECT user_id FROM identities WHERE issuer = ? AND subject = ?")
       .get(issuer, subject) as { user_id: string } | undefined;
     return row ? this.get(row.user_id) : undefined;
   }
@@ -180,9 +229,16 @@ export class UserStore {
     const id = randomUUID();
     const name = (identity.name.trim() || identity.subject).slice(0, MAX_NAME_LENGTH);
     this.db.prepare("INSERT INTO users (id, name) VALUES (?, ?)").run(id, name);
-    this.db
-      .prepare("INSERT INTO user_identities (issuer, subject, user_id) VALUES (?, ?, ?)")
-      .run(identity.issuer, identity.subject, id);
+    this.insertIdentity(id, identity);
     return id;
+  }
+
+  private insertIdentity(userId: string, identity: OidcIdentity): void {
+    const name = (identity.name.trim() || identity.subject).slice(0, MAX_NAME_LENGTH);
+    this.db
+      .prepare(
+        "INSERT INTO identities (id, user_id, issuer, subject, provider, name, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+      )
+      .run(randomUUID(), userId, identity.issuer, identity.subject, identity.provider ?? "oidc", name, this.now());
   }
 }

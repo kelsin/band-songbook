@@ -47,12 +47,17 @@ CREATE TABLE IF NOT EXISTS meta (
   key TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
-CREATE TABLE IF NOT EXISTS user_identities (
+CREATE TABLE IF NOT EXISTS identities (
+  id TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
   issuer TEXT NOT NULL,
   subject TEXT NOT NULL,
-  user_id TEXT NOT NULL UNIQUE REFERENCES users(id),
-  PRIMARY KEY (issuer, subject)
+  provider TEXT NOT NULL,
+  name TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  UNIQUE (issuer, subject)
 );
+CREATE INDEX IF NOT EXISTS identities_user ON identities (user_id);
 CREATE UNIQUE INDEX IF NOT EXISTS roles_name ON roles (name);
 CREATE TABLE IF NOT EXISTS user_roles (
   user_id TEXT NOT NULL REFERENCES users(id),
@@ -75,6 +80,22 @@ function addMissingColumns(db: Db, table: string, columns: Record<string, string
   }
 }
 
+/**
+ * Forward-only: databases from before account linking keep one (issuer, subject) per user in
+ * `user_identities`. Every such identity came from the generic OIDC provider.
+ */
+function migrateIdentities(db: Db) {
+  if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'user_identities'").get()) return;
+  db.transaction(() => {
+    db.prepare(
+      `INSERT OR IGNORE INTO identities (id, user_id, issuer, subject, provider, name, created_at)
+       SELECT lower(hex(randomblob(16))), i.user_id, i.issuer, i.subject, 'oidc', u.name, ?
+       FROM user_identities i JOIN users u ON u.id = i.user_id`,
+    ).run(Date.now());
+    db.exec("DROP TABLE user_identities");
+  })();
+}
+
 /** Monotonic counter of changes to anything `/api/sync` returns. */
 export function bumpRevision(db: Db): void {
   db.prepare(
@@ -91,6 +112,7 @@ export function openDb(path: string): Db {
   const db = new Database(path);
   db.pragma("journal_mode = WAL");
   db.exec(SCHEMA);
+  migrateIdentities(db);
   // playlists.song_ids: JSON array of song ids (order = play order).
   // setlists.entries: JSON array of {songId, note?} (a song may repeat).
   addMissingColumns(db, "playlists", { song_ids: "TEXT NOT NULL DEFAULT '[]'" });

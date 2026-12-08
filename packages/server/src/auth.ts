@@ -57,7 +57,16 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const FLOW_TTL_MS = 10 * 60 * 1000;
 
 type SessionPayload = { exp: number; uid?: string; idn?: OidcIdentity };
-type FlowPayload = { exp: number; provider: string; state: string; nonce: string; verifier: string };
+type FlowPayload = {
+  exp: number;
+  provider: string;
+  /** "link" attaches the identity to user `uid`; anything else is a sign-in. */
+  intent?: "login" | "link";
+  uid?: string;
+  state: string;
+  nonce: string;
+  verifier: string;
+};
 type Session = { user: User } | { pending: OidcIdentity };
 
 type AuthContext = { users: UserStore; now: () => number };
@@ -80,6 +89,8 @@ const STATUS: Record<UserStoreErrorCode, number> = {
   not_found: 404,
   unknown_role: 400,
   invalid_role: 400,
+  identity_taken: 409,
+  last_identity: 409,
 };
 
 const random = () => randomBytes(32).toString("base64url");
@@ -149,6 +160,8 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   const secure = new URL(base).protocol === "https:";
   const cookieOpts = { httpOnly: true, sameSite: "lax", secure, signed: true } as const;
 
+  const publicProviders = cfg.providers.map(({ id, name }) => ({ id, name }));
+
   app.register(fastifyCookie, { secret });
   app.decorate("songbookAuth", { users, now });
   app.decorateRequest("user", null);
@@ -205,11 +218,12 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     return session.pending;
   };
 
-  const login = async (provider: AuthProvider | undefined, reply: FastifyReply) => {
+  const login = async (provider: AuthProvider | undefined, reply: FastifyReply, linkUid?: string) => {
     if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
     const flow: FlowPayload = {
       exp: now() + FLOW_TTL_MS,
       provider: provider.id,
+      ...(linkUid ? { intent: "link" as const, uid: linkUid } : {}),
       state: random(),
       nonce: random(),
       verifier: random(),
@@ -238,6 +252,8 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     const redirectUri = redirectUriFor(provider.id);
     const callbackUrl = new URL(redirectUri);
     callbackUrl.search = new URL(request.url, "http://callback").search;
+    const linking = flow.intent === "link";
+    const account = (result: string) => reply.redirect(`${base}/account?link=${result}`);
     let identity: OidcIdentity;
     try {
       identity = await provider.exchange({
@@ -249,7 +265,21 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
       });
     } catch (err) {
       request.log.warn({ err, provider: provider.id }, "sign-in exchange failed");
-      return reply.code(401).send({ error: "Sign-in failed" });
+      return linking ? account("failed") : reply.code(401).send({ error: "Sign-in failed" });
+    }
+    identity = { ...identity, provider: provider.id };
+    if (linking) {
+      // Never starts a session: only attaches to the user who started the flow, if still signed in as them.
+      const session = resolveSession(request);
+      if (!session || !("user" in session) || session.user.id !== flow.uid) return account("session");
+      try {
+        users.linkIdentity(session.user.id, identity);
+      } catch (err) {
+        if (err instanceof UserStoreError && err.code === "identity_taken") return account("taken");
+        request.log.warn({ err, provider: provider.id }, "linking failed");
+        return account("failed");
+      }
+      return account("ok");
     }
     const user = users.byIdentity(identity.issuer, identity.subject);
     startSession(reply, user ? { uid: user.id } : { idn: identity });
@@ -262,6 +292,12 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   app.get<{ Params: { provider: string } }>("/auth/callback/:provider", (request, reply) =>
     callback(byId.get(request.params.provider as ProviderId), request, reply),
   );
+  // A plain GET that only starts the redirect: nothing is bound without the signed flow cookie.
+  app.get<{ Params: { provider: string } }>("/auth/link/:provider", (request, reply) => {
+    const session = resolveSession(request);
+    if (!session || !("user" in session)) return reply.code(401).send({ error: "unauthorized" });
+    return login(byId.get(request.params.provider as ProviderId), reply, session.user.id);
+  });
   if (legacy) {
     app.get("/auth/login", (_request, reply) => login(cfg.providers[0], reply));
     app.get("/auth/callback", (request, reply) => callback(cfg.providers[0], request, reply));
@@ -276,9 +312,20 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     const session = resolveSession(request);
     // Signed-out visitors get the sign-in options along with the 401.
     if (!session) {
-      return reply.code(401).send({ error: "unauthorized", providers: cfg.providers.map(({ id, name }) => ({ id, name })) });
+      return reply.code(401).send({ error: "unauthorized", providers: publicProviders });
     }
-    return "user" in session ? { user: session.user } : { pending: { name: session.pending.name } };
+    return "user" in session
+      ? { user: session.user, identities: users.identities(session.user.id), providers: publicProviders }
+      : { pending: { name: session.pending.name } };
+  });
+
+  app.delete<{ Params: { id: string } }>("/api/me/identities/:id", { preHandler: requireUser }, async (request, reply) => {
+    try {
+      users.unlinkIdentity(request.user!.id, request.params.id);
+      return reply.code(204).send();
+    } catch (err) {
+      return fail(reply, err);
+    }
   });
 
   app.post<{ Body: { token: string } }>(
