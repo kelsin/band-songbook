@@ -1,5 +1,5 @@
 /**
- * OIDC login, sessions and the user/role/invite admin API.
+ * Sign-in (GitHub, Discord, Google, generic OIDC), sessions and the user/role/invite admin API.
  *
  * Sessions are stateless: a signed (HMAC, via @fastify/cookie) HttpOnly
  * SameSite=Lax cookie holding base64url JSON with an expiry 7 days out, and
@@ -15,7 +15,13 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import { AttemptLimiter } from "./attemptLimiter";
 import { type OidcIdentity, type User, type UserStore, UserStoreError, type UserStoreErrorCode } from "./users";
 
-export interface OidcProvider {
+export type ProviderId = "github" | "discord" | "google" | "oidc";
+
+/** One way to sign in: OIDC (Google, generic) or plain OAuth 2 (GitHub, Discord). */
+export interface AuthProvider {
+  id: ProviderId;
+  /** Shown on the sign-in button. */
+  name: string;
   authorizationUrl(p: {
     redirectUri: string;
     state: string;
@@ -36,7 +42,8 @@ export interface OidcProvider {
 export type AuthConfig = {
   /** Public origin (and optional path prefix) of this instance, e.g. https://songs.example.com */
   baseUrl: string;
-  provider: OidcProvider;
+  /** At least one. Routes are /auth/login/:id and /auth/callback/:id. */
+  providers: AuthProvider[];
   /** Defaults to env SONGBOOK_SESSION_SECRET. Required, at least 32 characters. */
   sessionSecret?: string;
   /** Defaults to env SONGBOOK_SETUP_TOKEN. When empty, the admin claim is disabled. */
@@ -50,7 +57,7 @@ const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const FLOW_TTL_MS = 10 * 60 * 1000;
 
 type SessionPayload = { exp: number; uid?: string; idn?: OidcIdentity };
-type FlowPayload = { exp: number; state: string; nonce: string; verifier: string };
+type FlowPayload = { exp: number; provider: string; state: string; nonce: string; verifier: string };
 type Session = { user: User } | { pending: OidcIdentity };
 
 type AuthContext = { users: UserStore; now: () => number };
@@ -133,7 +140,12 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
   }
   const now = cfg.now ?? Date.now;
   const base = cfg.baseUrl.replace(/\/+$/, "");
-  const redirectUri = `${base}/auth/callback`;
+  if (cfg.providers.length === 0) throw new Error("at least one sign-in provider is required");
+  const byId = new Map(cfg.providers.map((p) => [p.id, p]));
+  // Existing deployments registered <base>/auth/callback with their OIDC provider; it keeps
+  // working while the generic OIDC provider is the only one configured.
+  const legacy = cfg.providers.length === 1 && cfg.providers[0]!.id === "oidc";
+  const redirectUriFor = (id: string) => `${base}/auth/callback${legacy ? "" : `/${id}`}`;
   const secure = new URL(base).protocol === "https:";
   const cookieOpts = { httpOnly: true, sameSite: "lax", secure, signed: true } as const;
 
@@ -193,30 +205,42 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
     return session.pending;
   };
 
-  app.get("/auth/login", async (_request, reply) => {
-    const flow: FlowPayload = { exp: now() + FLOW_TTL_MS, state: random(), nonce: random(), verifier: random() };
+  const login = async (provider: AuthProvider | undefined, reply: FastifyReply) => {
+    if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
+    const flow: FlowPayload = {
+      exp: now() + FLOW_TTL_MS,
+      provider: provider.id,
+      state: random(),
+      nonce: random(),
+      verifier: random(),
+    };
     const codeChallenge = createHash("sha256").update(flow.verifier).digest("base64url");
-    const url = await cfg.provider.authorizationUrl({
-      redirectUri,
+    const url = await provider.authorizationUrl({
+      redirectUri: redirectUriFor(provider.id),
       state: flow.state,
       nonce: flow.nonce,
       codeChallenge,
     });
     reply.setCookie(FLOW_COOKIE, encode(flow), { ...cookieOpts, path: "/auth", maxAge: FLOW_TTL_MS / 1000 });
     return reply.redirect(url);
-  });
+  };
 
-  app.get("/auth/callback", async (request, reply) => {
+  const callback = async (provider: AuthProvider | undefined, request: FastifyRequest, reply: FastifyReply) => {
+    if (!provider) return reply.code(404).send({ error: "unknown sign-in provider" });
     const flow = readSigned<FlowPayload>(request, FLOW_COOKIE, now());
     reply.clearCookie(FLOW_COOKIE, { path: "/auth" });
     const query = request.query as Record<string, string | undefined>;
-    if (!flow || query.state !== flow.state) return reply.code(400).send({ error: "invalid login state" });
+    // The flow cookie is bound to the provider that started it.
+    if (!flow || flow.provider !== provider.id || query.state !== flow.state) {
+      return reply.code(400).send({ error: "invalid login state" });
+    }
 
+    const redirectUri = redirectUriFor(provider.id);
     const callbackUrl = new URL(redirectUri);
     callbackUrl.search = new URL(request.url, "http://callback").search;
     let identity: OidcIdentity;
     try {
-      identity = await cfg.provider.exchange({
+      identity = await provider.exchange({
         callbackUrl,
         redirectUri,
         state: flow.state,
@@ -224,13 +248,24 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
         codeVerifier: flow.verifier,
       });
     } catch (err) {
-      request.log.warn({ err }, "oidc exchange failed");
-      return reply.code(401).send({ error: "login failed" });
+      request.log.warn({ err, provider: provider.id }, "sign-in exchange failed");
+      return reply.code(401).send({ error: "Sign-in failed" });
     }
     const user = users.byIdentity(identity.issuer, identity.subject);
     startSession(reply, user ? { uid: user.id } : { idn: identity });
     return reply.redirect(`${base}/`);
-  });
+  };
+
+  app.get<{ Params: { provider: string } }>("/auth/login/:provider", (request, reply) =>
+    login(byId.get(request.params.provider as ProviderId), reply),
+  );
+  app.get<{ Params: { provider: string } }>("/auth/callback/:provider", (request, reply) =>
+    callback(byId.get(request.params.provider as ProviderId), request, reply),
+  );
+  if (legacy) {
+    app.get("/auth/login", (_request, reply) => login(cfg.providers[0], reply));
+    app.get("/auth/callback", (request, reply) => callback(cfg.providers[0], request, reply));
+  }
 
   app.post("/auth/logout", async (_request, reply) => {
     reply.clearCookie(SESSION_COOKIE, { path: "/" });
@@ -239,7 +274,10 @@ export function registerAuthRoutes(app: FastifyInstance, users: UserStore, cfg: 
 
   app.get("/api/me", async (request, reply) => {
     const session = resolveSession(request);
-    if (!session) return reply.code(401).send({ error: "unauthorized" });
+    // Signed-out visitors get the sign-in options along with the 401.
+    if (!session) {
+      return reply.code(401).send({ error: "unauthorized", providers: cfg.providers.map(({ id, name }) => ({ id, name })) });
+    }
     return "user" in session ? { user: session.user } : { pending: { name: session.pending.name } };
   });
 

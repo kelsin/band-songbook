@@ -4,13 +4,15 @@ import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { buildApp, type AppDeps, createDeps } from "../src/app";
-import { type OidcProvider, SESSION_COOKIE } from "../src/auth";
+import { type AuthProvider, SESSION_COOKIE } from "../src/auth";
 import type { SongRenders } from "../src/renderPipeline";
 import type { OidcIdentity } from "../src/users";
 
 const SETUP = "correct-horse-battery-staple-0123456789";
 const alice: OidcIdentity = { issuer: "https://idp.test", subject: "alice", name: "Alice" };
-const provider: OidcProvider = {
+const provider: AuthProvider = {
+  id: "oidc",
+  name: "OIDC",
   async authorizationUrl(p) {
     const u = new URL("https://idp.test/authorize");
     u.searchParams.set("state", p.state);
@@ -20,7 +22,7 @@ const provider: OidcProvider = {
     return alice;
   },
 };
-const auth = { baseUrl: "http://localhost:3000", sessionSecret: "test-session-secret-0123456789abcdef", setupToken: SETUP, provider };
+const auth = { baseUrl: "http://localhost:3000", sessionSecret: "test-session-secret-0123456789abcdef", setupToken: SETUP, providers: [provider] };
 const src = (title = "T") => `---\ntitle: ${title}\ntuning: Standard\n---\n\n## Verse\n[Am]Hello\n`;
 const fakeRenders: SongRenders = { blocks: {}, chords: { Am: "<svg/>" }, chordErrors: {} };
 

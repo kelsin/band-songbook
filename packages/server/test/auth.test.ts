@@ -2,7 +2,7 @@ import Fastify, { type FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import {
   type AuthConfig,
-  type OidcProvider,
+  type AuthProvider,
   registerAuthRoutes,
   requireAdmin,
   requireUser,
@@ -118,8 +118,10 @@ describe("UserStore", () => {
 
 /** Stub IdP: the authorization "code" is the subject of a known identity. */
 function stubProvider(identities: OidcIdentity[]) {
-  const calls: { authorize: Parameters<OidcProvider["authorizationUrl"]>[0][] } = { authorize: [] };
-  const provider: OidcProvider = {
+  const calls: { authorize: Parameters<AuthProvider["authorizationUrl"]>[0][] } = { authorize: [] };
+  const provider: AuthProvider = {
+    id: "oidc",
+    name: "OIDC",
     async authorizationUrl(p) {
       calls.authorize.push(p);
       const u = new URL("https://idp.test/authorize");
@@ -154,7 +156,7 @@ describe("auth routes", () => {
       baseUrl: "http://localhost:3000",
       sessionSecret: SECRET,
       setupToken: SETUP,
-      provider: stub.provider,
+      providers: [stub.provider],
       now: clock,
       ...overrides,
     });
@@ -459,11 +461,168 @@ describe("auth routes", () => {
   });
 });
 
+describe("several providers", () => {
+  let app: FastifyInstance;
+  const calls: Record<string, Parameters<AuthProvider["authorizationUrl"]>[0][]> = { github: [], discord: [] };
+
+  const make = (id: "github" | "discord" | "oidc", subject: string): AuthProvider => ({
+    id,
+    name: id,
+    async authorizationUrl(p) {
+      (calls[id] ??= []).push(p);
+      return `https://${id}.test/authorize?state=${p.state}`;
+    },
+    async exchange(p) {
+      if (p.callbackUrl.searchParams.get("code") !== "ok") throw new Error("bad code");
+      return { issuer: id, subject, name: `${id} user` };
+    },
+  });
+
+  function build(providers: AuthProvider[]) {
+    now = Date.UTC(2026, 0, 1);
+    app = Fastify();
+    registerAuthRoutes(app, new UserStore(openDb(":memory:"), clock), {
+      baseUrl: "http://localhost:3000",
+      sessionSecret: SECRET,
+      setupToken: SETUP,
+      providers,
+      now: clock,
+    });
+    return app;
+  }
+  afterEach(() => app.close());
+
+  const flowCookie = (res: { cookies: { name: string; value: string }[] }) =>
+    res.cookies.find((c) => c.name === "songbook_oidc")!.value;
+
+  test("each provider has its own login and callback route and redirect URI", async () => {
+    build([make("github", "1"), make("discord", "2")]);
+    for (const id of ["github", "discord"]) {
+      const start = await app.inject({ method: "GET", url: `/auth/login/${id}` });
+      expect(start.statusCode).toBe(302);
+      expect(start.headers.location).toMatch(new RegExp(`^https://${id}\\.test/authorize`));
+      const p = calls[id]!.at(-1)!;
+      expect(p.redirectUri).toBe(`http://localhost:3000/auth/callback/${id}`);
+      const cb = await app.inject({
+        method: "GET",
+        url: `/auth/callback/${id}?code=ok&state=${p.state}`,
+        cookies: { songbook_oidc: flowCookie(start) },
+      });
+      expect(cb.statusCode).toBe(302);
+      expect(cb.cookies.find((c) => c.name === SESSION_COOKIE)).toBeDefined();
+    }
+  });
+
+  test("a callback cannot complete with state issued for another provider", async () => {
+    build([make("github", "1"), make("discord", "2")]);
+    const start = await app.inject({ method: "GET", url: "/auth/login/github" });
+    const { state } = calls.github!.at(-1)!;
+    const cb = await app.inject({
+      method: "GET",
+      url: `/auth/callback/discord?code=ok&state=${state}`,
+      cookies: { songbook_oidc: flowCookie(start) },
+    });
+    expect(cb.statusCode).toBe(400);
+    expect(cb.cookies.find((c) => c.name === SESSION_COOKIE)).toBeUndefined();
+  });
+
+  test("a flow state is single use", async () => {
+    build([make("github", "1")]);
+    const start = await app.inject({ method: "GET", url: "/auth/login/github" });
+    const url = `/auth/callback/github?code=ok&state=${calls.github!.at(-1)!.state}`;
+    const cookies = { songbook_oidc: flowCookie(start) };
+    expect((await app.inject({ method: "GET", url, cookies })).statusCode).toBe(302);
+    // The browser dropped the cleared cookie; a replayed one with no cookie fails.
+    expect((await app.inject({ method: "GET", url })).statusCode).toBe(400);
+  });
+
+  test("a failed exchange answers a generic message without leaking details", async () => {
+    build([make("github", "1")]);
+    const start = await app.inject({ method: "GET", url: "/auth/login/github" });
+    const res = await app.inject({
+      method: "GET",
+      url: `/auth/callback/github?code=bad&state=${calls.github!.at(-1)!.state}`,
+      cookies: { songbook_oidc: flowCookie(start) },
+    });
+    expect(res.statusCode).toBe(401);
+    expect(res.json()).toEqual({ error: "Sign-in failed" });
+  });
+
+  test("an unknown provider is a 404 on both routes", async () => {
+    build([make("github", "1")]);
+    expect((await app.inject({ method: "GET", url: "/auth/login/nope" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/auth/callback/nope?code=ok&state=x" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/auth/login/discord" })).statusCode).toBe(404);
+  });
+
+  test("legacy /auth/login and /auth/callback exist only when oidc is the sole provider", async () => {
+    build([make("github", "1"), make("oidc", "3")]);
+    expect((await app.inject({ method: "GET", url: "/auth/login" })).statusCode).toBe(404);
+    expect((await app.inject({ method: "GET", url: "/auth/callback?code=ok&state=x" })).statusCode).toBe(404);
+    await app.close();
+
+    build([make("github", "1")]);
+    expect((await app.inject({ method: "GET", url: "/auth/login" })).statusCode).toBe(404);
+    await app.close();
+
+    build([make("oidc", "3")]);
+    const start = await app.inject({ method: "GET", url: "/auth/login" });
+    expect(start.statusCode).toBe(302);
+    // The legacy redirect URI stays registered-compatible for both entry points.
+    expect(calls.oidc!.at(-1)!.redirectUri).toBe("http://localhost:3000/auth/callback");
+    const viaId = await app.inject({ method: "GET", url: "/auth/login/oidc" });
+    expect(viaId.statusCode).toBe(302);
+    expect(calls.oidc!.at(-1)!.redirectUri).toBe("http://localhost:3000/auth/callback");
+    const cb = await app.inject({
+      method: "GET",
+      url: `/auth/callback?code=ok&state=${calls.oidc!.at(-1)!.state}`,
+      cookies: { songbook_oidc: flowCookie(viaId) },
+    });
+    expect(cb.statusCode).toBe(302);
+  });
+
+  test("the same person on two providers is two users", async () => {
+    build([make("github", "7"), make("discord", "7")]);
+    const users: string[] = [];
+    for (const id of ["github", "discord"]) {
+      const start = await app.inject({ method: "GET", url: `/auth/login/${id}` });
+      const cb = await app.inject({
+        method: "GET",
+        url: `/auth/callback/${id}?code=ok&state=${calls[id]!.at(-1)!.state}`,
+        cookies: { songbook_oidc: flowCookie(start) },
+      });
+      users.push(cb.cookies.find((c) => c.name === SESSION_COOKIE)!.value);
+    }
+    expect(users[0]).not.toBe(users[1]);
+  });
+
+  test("/api/me lists the providers to signed-out visitors", async () => {
+    build([make("github", "1"), make("discord", "2")]);
+    const res = await app.inject({ method: "GET", url: "/api/me" });
+    expect(res.statusCode).toBe(401);
+    expect(res.json().providers).toEqual([
+      { id: "github", name: "github" },
+      { id: "discord", name: "discord" },
+    ]);
+  });
+
+  test("registerAuthRoutes refuses an empty provider list", () => {
+    expect(() =>
+      registerAuthRoutes(Fastify(), new UserStore(openDb(":memory:"), clock), {
+        baseUrl: "http://localhost:3000",
+        sessionSecret: SECRET,
+        setupToken: SETUP,
+        providers: [],
+      }),
+    ).toThrow(/provider/);
+  });
+});
+
 function baseCfg(): AuthConfig {
   return {
     baseUrl: "http://localhost:3000",
     sessionSecret: SECRET,
     setupToken: SETUP,
-    provider: stubProvider([]).provider,
+    providers: [stubProvider([]).provider],
   };
 }

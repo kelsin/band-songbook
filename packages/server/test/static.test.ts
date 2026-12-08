@@ -5,7 +5,7 @@ import path from "node:path";
 import type { FastifyInstance } from "fastify";
 import { afterEach, beforeEach, describe, expect, test } from "vitest";
 import { buildApp, createDeps } from "../src/app";
-import type { OidcProvider } from "../src/auth";
+import type { AuthProvider } from "../src/auth";
 import { loadEnv } from "../src/config";
 import { contentSecurityPolicy, registerStatic } from "../src/static";
 
@@ -14,7 +14,9 @@ const INDEX = `<!doctype html><html><head><link href="/_app/immutable/entry/star
 <body><div style="display: contents"><script>${SCRIPT}</script></div></body></html>`;
 const hash = (s: string) => `'sha256-${createHash("sha256").update(s).digest("base64")}'`;
 
-const provider: OidcProvider = {
+const provider: AuthProvider = {
+  id: "oidc",
+  name: "OIDC",
   async authorizationUrl() {
     return "https://idp.test/authorize";
   },
@@ -38,7 +40,7 @@ beforeEach(() => {
   fs.mkdirSync(path.join(tmp, "data"));
   const deps = createDeps({
     dataDir: path.join(tmp, "data"),
-    auth: { baseUrl: "http://localhost:3000", provider, sessionSecret: "s".repeat(32), setupToken: "t".repeat(32) },
+    auth: { baseUrl: "http://localhost:3000", providers: [provider], sessionSecret: "s".repeat(32), setupToken: "t".repeat(32) },
     renderSong: async () => ({ blocks: {}, chords: {}, chordErrors: {} }),
   });
   app = buildApp(deps);
@@ -89,7 +91,7 @@ describe("static PWA", () => {
   test("API and auth routes are unaffected", async () => {
     const me = await get("/api/me");
     expect(me.statusCode).toBe(401);
-    expect(me.json()).toEqual({ error: "unauthorized" });
+    expect(me.json()).toMatchObject({ error: "unauthorized" });
     const login = await get("/auth/login");
     expect(login.statusCode).toBe(302);
     expect(login.headers.location).toBe("https://idp.test/authorize");
@@ -163,7 +165,7 @@ describe("loadEnv", () => {
   test("defaults the data dir to /data", () => {
     const env = loadEnv(base);
     expect(env.dataDir).toBe("/data");
-    expect(env.oidc).toEqual({ issuerUrl: "https://idp.example.com", clientId: "id", clientSecret: "secret" });
+    expect(env.providers).toEqual({ oidc: { issuerUrl: "https://idp.example.com", clientId: "id", clientSecret: "secret" } });
     expect(loadEnv({ ...base, SONGBOOK_DATA_DIR: "/srv/x", SONGBOOK_WEB_DIR: "/w" })).toMatchObject({
       dataDir: "/srv/x",
       webDir: "/w",
@@ -178,8 +180,39 @@ describe("loadEnv", () => {
   });
 
   test("names every missing required variable", () => {
-    expect(() => loadEnv({ SONGBOOK_BASE_URL: "https://x" })).toThrow(
-      "missing required environment variables: SONGBOOK_OIDC_ISSUER, SONGBOOK_OIDC_CLIENT_ID, SONGBOOK_OIDC_CLIENT_SECRET",
+    expect(() => loadEnv({ ...base, SONGBOOK_BASE_URL: "" })).toThrow(
+      "missing required environment variables: SONGBOOK_BASE_URL",
+    );
+  });
+
+  test("at least one sign-in provider must be configured", () => {
+    expect(() => loadEnv({ SONGBOOK_BASE_URL: "https://x" })).toThrow(/no sign-in provider configured/);
+  });
+
+  test("each provider is optional and any one is enough", () => {
+    const only = (env: Record<string, string>) => loadEnv({ SONGBOOK_BASE_URL: "https://x", ...env }).providers;
+    expect(only({ SONGBOOK_GITHUB_CLIENT_ID: "a", SONGBOOK_GITHUB_CLIENT_SECRET: "b" })).toEqual({
+      github: { clientId: "a", clientSecret: "b" },
+    });
+    expect(
+      only({
+        SONGBOOK_DISCORD_CLIENT_ID: "a",
+        SONGBOOK_DISCORD_CLIENT_SECRET: "b",
+        SONGBOOK_GOOGLE_CLIENT_ID: "c",
+        SONGBOOK_GOOGLE_CLIENT_SECRET: "d",
+      }),
+    ).toEqual({ discord: { clientId: "a", clientSecret: "b" }, google: { clientId: "c", clientSecret: "d" } });
+  });
+
+  test("a provider with only some of its settings is a startup error", () => {
+    const bad = (env: Record<string, string>) => () => loadEnv({ ...base, ...env });
+    expect(bad({ SONGBOOK_GITHUB_CLIENT_ID: "a" })).toThrow("also set SONGBOOK_GITHUB_CLIENT_SECRET");
+    expect(bad({ SONGBOOK_GOOGLE_CLIENT_SECRET: "a" })).toThrow("also set SONGBOOK_GOOGLE_CLIENT_ID");
+    expect(bad({ SONGBOOK_DISCORD_CLIENT_ID: "a", SONGBOOK_DISCORD_CLIENT_SECRET: "  " })).toThrow(
+      "also set SONGBOOK_DISCORD_CLIENT_SECRET",
+    );
+    expect(() => loadEnv({ SONGBOOK_BASE_URL: "https://x", SONGBOOK_OIDC_ISSUER: "https://i" })).toThrow(
+      "also set SONGBOOK_OIDC_CLIENT_ID, SONGBOOK_OIDC_CLIENT_SECRET",
     );
   });
 });

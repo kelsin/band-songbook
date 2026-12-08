@@ -5,10 +5,49 @@ export type ServerEnv = {
   baseUrl: string;
   dataDir: string;
   webDir: string;
-  oidc: { issuerUrl: string; clientId: string; clientSecret: string };
+  providers: ProvidersEnv;
   /** Set when renders go to the isolated renderer service; null renders in-process (strict mode). */
   renderer: RendererEnv | null;
 };
+
+export type ClientCreds = { clientId: string; clientSecret: string };
+/** Each sign-in provider is optional; at least one is configured. */
+export type ProvidersEnv = {
+  github?: ClientCreds;
+  discord?: ClientCreds;
+  google?: ClientCreds;
+  oidc?: ClientCreds & { issuerUrl: string };
+};
+
+/** Reads SONGBOOK_{GITHUB,DISCORD,GOOGLE}_CLIENT_{ID,SECRET} and SONGBOOK_OIDC_{ISSUER,CLIENT_ID,CLIENT_SECRET}. */
+export function providersFromEnv(env: NodeJS.ProcessEnv = process.env): ProvidersEnv {
+  const group = (names: string[]): string[] | undefined => {
+    const values = names.map((n) => env[n]?.trim() ?? "");
+    if (values.every((v) => !v)) return undefined;
+    const unset = names.filter((_, i) => !values[i]);
+    if (unset.length) throw new Error(`incomplete sign-in provider settings: also set ${unset.join(", ")}`);
+    return values;
+  };
+  const pair = (prefix: string): ClientCreds | undefined => {
+    const v = group([`${prefix}_CLIENT_ID`, `${prefix}_CLIENT_SECRET`]);
+    return v && { clientId: v[0]!, clientSecret: v[1]! };
+  };
+  const providers: ProvidersEnv = {};
+  const github = pair("SONGBOOK_GITHUB");
+  if (github) providers.github = github;
+  const discord = pair("SONGBOOK_DISCORD");
+  if (discord) providers.discord = discord;
+  const google = pair("SONGBOOK_GOOGLE");
+  if (google) providers.google = google;
+  const o = group(["SONGBOOK_OIDC_ISSUER", "SONGBOOK_OIDC_CLIENT_ID", "SONGBOOK_OIDC_CLIENT_SECRET"]);
+  if (o) providers.oidc = { issuerUrl: o[0]!, clientId: o[1]!, clientSecret: o[2]! };
+  if (Object.keys(providers).length === 0) {
+    throw new Error(
+      "no sign-in provider configured: set the CLIENT_ID and CLIENT_SECRET of at least one of SONGBOOK_GITHUB_*, SONGBOOK_DISCORD_*, SONGBOOK_GOOGLE_*, or SONGBOOK_OIDC_ISSUER/_CLIENT_ID/_CLIENT_SECRET",
+    );
+  }
+  return providers;
+}
 
 export type RendererEnv = { url: string; token: string | null };
 
@@ -41,11 +80,6 @@ export function loadEnv(env: NodeJS.ProcessEnv = process.env): ServerEnv {
     return v ?? "";
   };
   const baseUrl = req("SONGBOOK_BASE_URL");
-  const oidc = {
-    issuerUrl: req("SONGBOOK_OIDC_ISSUER"),
-    clientId: req("SONGBOOK_OIDC_CLIENT_ID"),
-    clientSecret: req("SONGBOOK_OIDC_CLIENT_SECRET"),
-  };
   if (missing.length) throw new Error(`missing required environment variables: ${missing.join(", ")}`);
   const url = new URL(baseUrl);
   if (!/^https?:$/.test(url.protocol)) throw new Error("SONGBOOK_BASE_URL must be an http(s) URL");
@@ -55,7 +89,7 @@ export function loadEnv(env: NodeJS.ProcessEnv = process.env): ServerEnv {
     baseUrl,
     dataDir: env.SONGBOOK_DATA_DIR?.trim() || "/data",
     webDir: env.SONGBOOK_WEB_DIR?.trim() || DEFAULT_WEB_DIR,
-    oidc,
+    providers: providersFromEnv(env),
     renderer: rendererFromEnv(env),
   };
 }

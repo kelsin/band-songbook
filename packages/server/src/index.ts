@@ -3,7 +3,7 @@
 import { buildApp, createDeps } from "./app";
 import { loadEnv } from "./config";
 import { lilypondLimits } from "./lilypond";
-import { openIdProvider } from "./oidc";
+import { createProviders } from "./providers";
 import { registerStatic } from "./static";
 
 const env = loadEnv();
@@ -26,8 +26,8 @@ if (env.renderer) {
   );
 }
 
-const deps = createDeps({ dataDir: env.dataDir, auth: { baseUrl: env.baseUrl, provider: openIdProvider(env.oidc) } });
-// Warnings and errors only (failed OIDC exchanges, unhandled errors), as JSON on stdout.
+const deps = createDeps({ dataDir: env.dataDir, auth: { baseUrl: env.baseUrl, providers: createProviders(env.providers) } });
+// Warnings and errors only (failed sign-ins, unhandled errors), as JSON on stdout.
 const app = buildApp(deps, { logLevel: "warn" });
 registerStatic(app, env.webDir);
 
