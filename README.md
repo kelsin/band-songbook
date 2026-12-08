@@ -4,6 +4,8 @@ A self-hostable songbook for bands. Songs are written in a plain text format wit
 
 Packages: `@songbook/format` (parser), `@songbook/server`, `@songbook/web`.
 
+Contributing: see [CONTRIBUTING.md](CONTRIBUTING.md) (Conventional Commits are required).
+
 ## Self-hosting
 
 One Docker image holds the Node server, the built PWA (served from the same origin) and LilyPond 2.24. It runs as two containers from that image (the app and an isolated renderer, see Isolation). The app listens on port 3000 and keeps all data (song files, renders, SQLite database) in the `/data` volume.
