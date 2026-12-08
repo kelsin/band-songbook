@@ -1,0 +1,85 @@
+# Example deployment. Copy to docker-compose.yml, put the variables in a .env file next to
+# it (see README "Self-hosting"), then `docker compose up -d --build`.
+# Put a TLS-terminating reverse proxy in front and set SONGBOOK_BASE_URL to its https URL.
+services:
+  songbook:
+    build: .
+    image: songbook
+    restart: unless-stopped
+    ports:
+      - "${SONGBOOK_PORT:-3000}:3000"
+    environment:
+      SONGBOOK_BASE_URL: ${SONGBOOK_BASE_URL:?set SONGBOOK_BASE_URL}
+      SONGBOOK_SESSION_SECRET: ${SONGBOOK_SESSION_SECRET:?set SONGBOOK_SESSION_SECRET (32+ chars)}
+      # Needed only until the first admin has signed in; remove it afterwards.
+      SONGBOOK_SETUP_TOKEN: ${SONGBOOK_SETUP_TOKEN:-}
+      # Sign-in providers: configure at least one (both id and secret). Redirect URIs: README "Sign-in".
+      SONGBOOK_GITHUB_CLIENT_ID: ${SONGBOOK_GITHUB_CLIENT_ID:-}
+      SONGBOOK_GITHUB_CLIENT_SECRET: ${SONGBOOK_GITHUB_CLIENT_SECRET:-}
+      SONGBOOK_DISCORD_CLIENT_ID: ${SONGBOOK_DISCORD_CLIENT_ID:-}
+      SONGBOOK_DISCORD_CLIENT_SECRET: ${SONGBOOK_DISCORD_CLIENT_SECRET:-}
+      SONGBOOK_GOOGLE_CLIENT_ID: ${SONGBOOK_GOOGLE_CLIENT_ID:-}
+      SONGBOOK_GOOGLE_CLIENT_SECRET: ${SONGBOOK_GOOGLE_CLIENT_SECRET:-}
+      SONGBOOK_OIDC_ISSUER: ${SONGBOOK_OIDC_ISSUER:-}
+      SONGBOOK_OIDC_CLIENT_ID: ${SONGBOOK_OIDC_CLIENT_ID:-}
+      SONGBOOK_OIDC_CLIENT_SECRET: ${SONGBOOK_OIDC_CLIENT_SECRET:-}
+      # Renders go to the isolated renderer below (full LilyPond). Without this the server
+      # renders in-process in strict mode, which is for development only.
+      SONGBOOK_RENDERER_URL: http://renderer:8081
+    volumes:
+      - songbook-data:/data
+    networks:
+      - default
+      - render
+    depends_on:
+      renderer:
+        condition: service_healthy
+    user: node
+    read_only: true
+    tmpfs:
+      - /tmp:size=256m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    pids_limit: 256
+
+  # Runs LilyPond on user-supplied source, including Scheme and \include. It has no secrets,
+  # no persistent volumes and no network egress, so a render cannot read the app's data or reach out.
+  renderer:
+    image: songbook
+    restart: unless-stopped
+    command: ["node", "dist/renderer.mjs"]
+    environment:
+      # Refuse to run LilyPond without prlimit memory limits. Keep this at exactly "1".
+      LILYPOND_REQUIRE_LIMITS: "1"
+      # Optional extra check; set the same value on songbook if you use it.
+      # SONGBOOK_RENDERER_TOKEN: ${SONGBOOK_RENDERER_TOKEN:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8081/health').then((r) => process.exit(r.ok ? 0 : 1), () => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+    networks:
+      - render
+    user: node
+    read_only: true
+    # The image declares VOLUME /data; cover it so the renderer gets no persistent or executable volume.
+    tmpfs:
+      - /tmp:size=256m,mode=1777,noexec,nosuid,nodev
+      - /data:size=1m,mode=1777,noexec,nosuid,nodev
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 2g
+    cpus: 2
+    pids_limit: 256
+
+networks:
+  # internal: no route out of the host; the only peer the renderer can reach is songbook.
+  render:
+    internal: true
+
+volumes:
+  songbook-data:

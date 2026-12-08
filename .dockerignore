@@ -1,0 +1,15 @@
+**/node_modules
+.git
+.superpowers
+data
+**/dist
+packages/web/build
+packages/web/.svelte-kit
+e2e
+test-results
+playwright-report
+*.log
+.env
+.env.*
+.claude
+*.local.json
