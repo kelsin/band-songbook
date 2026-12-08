@@ -2,10 +2,15 @@
 // member) needs: claiming admin with the setup token, or accepting an invite link.
 import type { User } from "./api";
 
+/** A configured way to sign in (the server's /api/me lists them for signed-out visitors). */
+export type Provider = { id: string; name: string };
+
+export const loginPath = (providerId: string): string => `/auth/login/${encodeURIComponent(providerId)}`;
+
 export type MeState =
   | { kind: "user"; user: User }
   | { kind: "pending"; name: string }
-  | { kind: "signedOut" }
+  | { kind: "signedOut"; providers: Provider[] }
   | { kind: "offline" }
   | { kind: "error" };
 
@@ -17,7 +22,7 @@ export async function fetchMe(f: typeof fetch = fetch): Promise<MeState> {
   } catch {
     return { kind: "offline" };
   }
-  if (res.status === 401) return { kind: "signedOut" };
+  if (res.status === 401) return { kind: "signedOut", providers: await providersFrom(res) };
   if (!res.ok) return { kind: "error" };
   try {
     const body = (await res.json()) as { user?: User; pending?: { name?: unknown } };
@@ -27,6 +32,18 @@ export async function fetchMe(f: typeof fetch = fetch): Promise<MeState> {
     // fall through
   }
   return { kind: "error" };
+}
+
+async function providersFrom(res: Response): Promise<Provider[]> {
+  try {
+    const list = ((await res.json()) as { providers?: unknown }).providers;
+    if (!Array.isArray(list)) return [];
+    return list.flatMap((p: { id?: unknown; name?: unknown }) =>
+      p && typeof p.id === "string" && typeof p.name === "string" ? [{ id: p.id, name: p.name }] : [],
+    );
+  } catch {
+    return [];
+  }
 }
 
 export type Screen = "app" | "login" | "finishSignIn";

@@ -6,6 +6,7 @@ import {
   decideScreen,
   fetchMe,
   inviteCodeFromPath,
+  loginPath,
   type KeyValueStore,
   peekInviteCode,
   rememberInviteCode,
@@ -26,7 +27,12 @@ describe("fetchMe", () => {
     const user = { id: "u1", name: "A", isAdmin: true, roles: [] };
     expect(await fetchMe(stub(json(200, { user })))).toEqual({ kind: "user", user });
     expect(await fetchMe(stub(json(200, { pending: { name: "Bo" } })))).toEqual({ kind: "pending", name: "Bo" });
-    expect(await fetchMe(stub(json(401, { error: "unauthorized" })))).toEqual({ kind: "signedOut" });
+    expect(await fetchMe(stub(json(401, { error: "unauthorized" })))).toEqual({ kind: "signedOut", providers: [] });
+    expect(
+      await fetchMe(
+        stub(json(401, { error: "unauthorized", providers: [{ id: "github", name: "GitHub" }, { id: 7 }, "x"] })),
+      ),
+    ).toEqual({ kind: "signedOut", providers: [{ id: "github", name: "GitHub" }] });
     expect(await fetchMe(stub(new TypeError("network")))).toEqual({ kind: "offline" });
     expect(await fetchMe(stub(json(500, {})))).toEqual({ kind: "error" });
     expect(await fetchMe(stub(json(200, { nonsense: 1 })))).toEqual({ kind: "error" });
@@ -40,9 +46,9 @@ describe("decideScreen", () => {
   });
 
   test("signed out goes to login unless a cached library can be read (an invite link always signs in)", () => {
-    expect(decideScreen({ kind: "signedOut" }, { hasCache: false, onInvite: false })).toBe("login");
-    expect(decideScreen({ kind: "signedOut" }, { hasCache: true, onInvite: false })).toBe("app");
-    expect(decideScreen({ kind: "signedOut" }, { hasCache: true, onInvite: true })).toBe("login");
+    expect(decideScreen({ kind: "signedOut", providers: [] }, { hasCache: false, onInvite: false })).toBe("login");
+    expect(decideScreen({ kind: "signedOut", providers: [] }, { hasCache: true, onInvite: false })).toBe("app");
+    expect(decideScreen({ kind: "signedOut", providers: [] }, { hasCache: true, onInvite: true })).toBe("login");
   });
 
   test("users, offline and errors show the app (sync reports problems)", () => {
@@ -123,4 +129,8 @@ describe("invite code persistence", () => {
     forgetInviteCode(s);
     expect(peekInviteCode(s)).toBeNull();
   });
+});
+
+test("loginPath links to the provider's login route", () => {
+  expect(loginPath("github")).toBe("/auth/login/github");
 });

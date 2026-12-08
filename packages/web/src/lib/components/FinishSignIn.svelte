@@ -11,7 +11,6 @@
 
   let { name }: { name: string } = $props();
 
-  const LOGIN = "/auth/login";
   let token = $state("");
   let busy = $state(false);
   let message = $state("");
@@ -24,7 +23,7 @@
       return;
     }
     if (r.error === "unauthorized") {
-      location.assign(LOGIN);
+      location.assign("/");
       return;
     }
     message = claimErrorText(r);

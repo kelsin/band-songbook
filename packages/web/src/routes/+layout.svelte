@@ -3,9 +3,17 @@
   import { onMount } from "svelte";
   import { get } from "svelte/store";
   import FinishSignIn from "../lib/components/FinishSignIn.svelte";
+  import SignIn from "../lib/components/SignIn.svelte";
   import { getMeta, openLibrary } from "../lib/db";
   import { hasPendingRenders } from "../lib/reader";
-  import { decideScreen, fetchMe, inviteCodeFromPath, rememberInviteCode } from "../lib/session";
+  import {
+    decideScreen,
+    fetchMe,
+    inviteCodeFromPath,
+    loginPath,
+    type Provider,
+    rememberInviteCode,
+  } from "../lib/session";
   import {
     cacheVersion,
     failureText,
@@ -18,10 +26,11 @@
   } from "../lib/syncState";
 
   let { children } = $props();
-  const LOGIN = "/auth/login";
   let isAdmin = $state(false);
   /** Set when signed in with OIDC but not yet a member: show the claim/invite screen. */
   let pendingName = $state<string | null>(null);
+  /** Set when there is a choice of providers to sign in with. */
+  let choices = $state<Provider[] | null>(null);
   /** The start-up sign-in decision is made; background syncs may run. They never redirect. */
   let started = $state(false);
 
@@ -34,6 +43,19 @@
     }
   }
 
+  /** One provider: go straight to it. Several: let the visitor pick. */
+  function signIn(providers: Provider[]): void {
+    if (providers.length === 1) return location.assign(loginPath(providers[0]!.id));
+    choices = providers;
+  }
+
+  /** The session ended while the app was open: ask the server which providers there are. */
+  async function signInAgain(): Promise<void> {
+    const me = await fetchMe();
+    if (me.kind === "signedOut") signIn(me.providers);
+    else location.reload();
+  }
+
   async function start(): Promise<void> {
     // An invite link: keep the code across the sign-in round trip (the callback lands on /).
     const code = inviteCodeFromPath(location.pathname);
@@ -41,13 +63,13 @@
     await refreshStatus();
     const me = await fetchMe();
     const screen = decideScreen(me, { hasCache: !!get(status)?.songCount, onInvite: code !== null });
-    if (screen === "login") return location.assign(LOGIN);
+    if (screen === "login" && me.kind === "signedOut") return signIn(me.providers);
     if (screen === "finishSignIn" && me.kind === "pending") {
       pendingName = me.name;
       return;
     }
     const r = await runSync("ifStale");
-    if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) return location.assign(LOGIN);
+    if (!r.ok && r.reason === "unauthorized" && !$status?.songCount) return void signInAgain();
     started = true;
   }
 
@@ -89,7 +111,9 @@
   });
 </script>
 
-{#if pendingName !== null}
+{#if choices !== null}
+  <SignIn providers={choices} />
+{:else if pendingName !== null}
   <FinishSignIn name={pendingName} />
 {:else}
 <nav>
@@ -115,7 +139,7 @@
       : $lastResult.reason === "unauthorized"
         ? failureText.unauthorized
         : "Sync failed: showing the cached library."}
-    {#if $lastResult.reason === "unauthorized"}<a href={LOGIN} data-sveltekit-reload>Sign in</a>{/if}
+    {#if $lastResult.reason === "unauthorized"}<button type="button" onclick={signInAgain}>Sign in</button>{/if}
   </p>
 {/if}
 
